@@ -354,6 +354,6 @@ function SectionsOrder({ f, value, onChange, label, action }: { f: Extract<PageF
 
 function IdsPicker({ source, value, onChange }: { source: 'game' | 'interaction' | 'manipulative' | 'guide'; value: string[]; onChange: (v: unknown) => void }) {
   const { entries } = useEntries()
-  const options = useMemo(() => itemsOf(source, entries).filter((it) => it.state !== 'hidden').map((it) => ({ value: it.ref, label: `${it.emoji} ${it.title}`, hint: it.desc })), [source, entries])
+  const options = useMemo(() => itemsOf(source, entries).filter((it) => it.state !== 'hidden' && it.state !== 'deleted').map((it) => ({ value: it.ref, label: `${it.emoji} ${it.title}`, hint: it.desc })), [source, entries])
   return <MultiPicker value={value} onChange={onChange} options={options} placeholder="Ad yazarak arayın ve ekleyin…" />
 }

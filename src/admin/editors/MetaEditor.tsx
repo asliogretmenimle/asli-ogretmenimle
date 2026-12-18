@@ -265,7 +265,7 @@ function Editor({ kind, item }: { kind: CmsKind; item?: AdminItem }) {
 
   const st = item ? stateInfo[item.state] : null
   const publicHref = `${info.prefix}${item?.ref ?? slug}`
-  const live = item && item.state !== 'draft' && item.state !== 'hidden'
+  const live = item && item.state !== 'draft' && item.state !== 'hidden' && item.state !== 'deleted'
   const [showPreview, setShowPreview] = useState(false)
 
   // Önizleme: kaydedilmemiş hâli sitenin gerçek sayfasında göster
@@ -334,6 +334,7 @@ function Editor({ kind, item }: { kind: CmsKind; item?: AdminItem }) {
         <div className={cx('min-w-0 space-y-6', showPreview && 'max-xl:hidden')}>
           {item?.state === 'draft' && <Callout tone="amber" title="Taslak">Bu değişiklikler henüz sitede görünmüyor. Hazır olduğunuzda “Yayınla”ya basın.</Callout>}
           {item?.state === 'hidden' && <Callout tone="red" title="Gizli">Bu içerik sitede görünmüyor ve bağlantısı açılmıyor.</Callout>}
+          {item?.state === 'deleted' && <Callout tone="red" title="Silindi">Bu içerik silindi: sitede görünmüyor. Listedeki “Silinenler” filtresinden geri getirebilirsiniz.</Callout>}
 
           {isCustom && (
             <Card title="Adres" desc="Sitedeki bağlantı">

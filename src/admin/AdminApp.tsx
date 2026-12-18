@@ -25,6 +25,7 @@ import { SettingsPage } from './pages/Settings'
 import { PageEditorRoute, PagesList } from './pages/Pages'
 import { AnalyticsPage } from './pages/Analytics'
 import { RequestsPage } from './pages/Requests'
+import { NewVersionBanner } from './NewVersion'
 
 const StudioHome = lazy(() => import('./studio/StudioHome').then((m) => ({ default: m.StudioHome })))
 const StudioWorkspace = lazy(() => import('./studio/StudioWorkspace').then((m) => ({ default: m.StudioWorkspace })))
@@ -448,6 +449,7 @@ function Shell({ email }: { email: string }) {
 
   return (
     <div className="min-h-dvh bg-paper text-ink">
+      <NewVersionBanner />
       <aside className="fixed inset-y-0 left-0 z-40 hidden w-[264px] border-r border-line bg-white lg:block">
         <Sidebar email={email} />
       </aside>

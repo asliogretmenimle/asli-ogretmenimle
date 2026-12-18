@@ -15,7 +15,14 @@ import type { Activity, ExternalLink, Grade } from '../data/types'
 import { outcomeByCode } from '../data/curriculum'
 import type { Tone } from './ui'
 
-export type ItemState = 'original' | 'edited' | 'hidden' | 'custom' | 'draft'
+export type ItemState = 'original' | 'edited' | 'hidden' | 'custom' | 'draft' | 'deleted'
+
+/**
+ * Koddaki bir öğe silinince dosyası kodda kalır; kayıt onu siteden kaldırır (gizli) ve bu işaretle
+ * panel listesinden de çıkarır. "Silinenler" filtresinden geri getirilebilir.
+ */
+export const DELETED_KEY = '$deleted'
+export const isDeletedEntry = (e: CmsEntry | undefined) => !!e?.hidden && !!(e.data as Record<string, unknown> | undefined)?.[DELETED_KEY]
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export interface AdminItem<T = any> {
@@ -43,6 +50,7 @@ export const stateInfo: Record<ItemState, { label: string; tone: Tone }> = {
   hidden: { label: 'Gizli', tone: 'red' },
   custom: { label: 'Yeni', tone: 'violet' },
   draft: { label: 'Taslak', tone: 'amber' },
+  deleted: { label: 'Silindi', tone: 'gray' },
 }
 
 export const kindInfo: Record<CmsKind, { label: string; plural: string; prefix: string; emoji: string }> = {
@@ -58,6 +66,7 @@ export const kindInfo: Record<CmsKind, { label: string; plural: string; prefix: 
 
 function stateOf(e: CmsEntry | undefined, custom: boolean): ItemState {
   if (!e) return 'original'
+  if (isDeletedEntry(e)) return 'deleted'
   if (e.hidden) return 'hidden'
   if (e.status === 'draft') return 'draft'
   return custom ? 'custom' : 'edited'

@@ -128,7 +128,7 @@ function GradeInner({ g }: { g: Grade }) {
 function TestSummary({ g, items }: { g: Grade; items: AdminItem[] }) {
   const counts = new Map<string, number>()
   for (const it of items) {
-    if (it.state === 'hidden' || it.state === 'draft') continue
+    if (it.state === 'hidden' || it.state === 'draft' || it.state === 'deleted') continue
     const a = it.value as QuizActivity
     if (a.anyCorrect || !a.questions?.length) continue
     const t = themeOfActivity(a)?.slug
@@ -205,7 +205,7 @@ function AddExisting({ open, onClose, g, kind }: { open: boolean; onClose: () =>
   const [q, setQ] = useState('')
   const [busy, setBusy] = useState<string | null>(null)
   const key = (s: string) => s.toLocaleLowerCase('tr')
-  const list = itemsOf(kind, entries).filter((it) => !it.grades.includes(g) && it.state !== 'hidden' && (!q || key(`${it.title} ${it.desc}`).includes(key(q))))
+  const list = itemsOf(kind, entries).filter((it) => !it.grades.includes(g) && it.state !== 'hidden' && it.state !== 'deleted' && (!q || key(`${it.title} ${it.desc}`).includes(key(q))))
   return (
     <Modal open={open} onClose={onClose} title={`${g}. sınıfa ${kindInfo[kind].label.toLocaleLowerCase('tr')} ekle`} desc="Seçtiğiniz içerik bu sınıfın listelerinde ve sınıf seçiminde görünür." size="lg">
       <input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Ara…" className={cx(inputCls, 'mb-3')} autoFocus />

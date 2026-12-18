@@ -5,7 +5,7 @@ import { Eye, EyeOff, ExternalLink, MoreHorizontal, Pencil, Search, Trash2, Undo
 import { ADMIN_PATH } from '../../cms/config'
 import type { Grade } from '../../data/types'
 import { deleteEntry, saveEntry } from '../api'
-import { diffPatch, kindInfo, stateInfo, type AdminItem, type ItemState } from '../catalog'
+import { DELETED_KEY, diffPatch, kindInfo, stateInfo, type AdminItem, type ItemState } from '../catalog'
 import { Badge, Empty, IconButton, cx, inputCls, timeAgo, useConfirm, useToast } from '../ui'
 
 export const editHref = (it: Pick<AdminItem, 'kind' | 'ref'>) => `${ADMIN_PATH}/duzenle/${it.kind}/${encodeURIComponent(it.ref)}`
@@ -44,13 +44,46 @@ export function useItemActions() {
     }
   }
 
+  /**
+   * Panelden eklenen öğe kalıcı silinir. Koddaki öğenin dosyası kodda kaldığı için siteden kaldırılır
+   * (sayfası açılmaz, listelerde ve site haritasında görünmez) ve panel listesinden çıkar.
+   */
   const remove = async (it: AdminItem) => {
-    if (!it.entry) return
-    const ok = await confirm({ title: 'Kalıcı olarak silinsin mi?', desc: `“${it.title}” siteden ve panelden kaldırılır. Bağlantısı çalışmaz. (Değişiklik geçmişinden geri getirilebilir.)`, confirm: 'Sil', danger: true })
+    const custom = it.entry?.origin === 'custom'
+    const ok = await confirm(
+      custom
+        ? { title: 'Kalıcı olarak silinsin mi?', desc: `“${it.title}” siteden ve panelden kaldırılır. Bağlantısı çalışmaz. (Değişiklik geçmişinden geri getirilebilir.)`, confirm: 'Sil', danger: true }
+        : { title: 'Silinsin mi?', desc: `“${it.title}” siteden kaldırılır: sayfası açılmaz, hiçbir listede görünmez. Sitenin kendi içeriği olduğu için yanlışlıkla silerseniz “Silinenler” filtresinden geri getirebilirsiniz.`, confirm: 'Sil', danger: true },
+    )
     if (!ok) return
     try {
-      await deleteEntry(it.entry.id)
-      toast('Silindi')
+      if (custom) await deleteEntry(it.entry!.id)
+      else if (it.entry) await saveEntry({ ...it.entry, hidden: true, data: { ...it.entry.data, [DELETED_KEY]: true } })
+      else
+        await saveEntry({
+          kind: it.kind,
+          ref: it.ref,
+          origin: 'builtin',
+          hidden: true,
+          // Etkinliklerde kayıt tam değiştirmedir: koddaki hâli de saklanır
+          data: { ...(it.kind === 'activity' ? (it.original as Record<string, unknown>) : {}), [DELETED_KEY]: true },
+          grade: it.kind === 'activity' ? it.grades[0] : null,
+        })
+      toast(`“${it.title}” silindi`)
+    } catch (e) {
+      toast((e as Error).message, 'error')
+    }
+  }
+
+  /** Silinen koddaki öğeyi geri getir (önceki düzenlemeleri korunur) */
+  const restore = async (it: AdminItem) => {
+    if (!it.entry) return
+    try {
+      const data = { ...(it.entry.data as Record<string, unknown>) }
+      delete data[DELETED_KEY]
+      if (it.kind !== 'activity' && !Object.keys(data).length) await deleteEntry(it.entry.id)
+      else await saveEntry({ ...it.entry, hidden: false, data })
+      toast(`“${it.title}” geri getirildi`)
     } catch (e) {
       toast((e as Error).message, 'error')
     }
@@ -68,7 +101,7 @@ export function useItemActions() {
     }
   }
 
-  return { hide, revert, remove, setGrades }
+  return { hide, revert, remove, restore, setGrades }
 }
 
 const FILTERS: { value: 'all' | ItemState; label: string }[] = [
@@ -77,6 +110,7 @@ const FILTERS: { value: 'all' | ItemState; label: string }[] = [
   { value: 'edited', label: 'Düzenlenen' },
   { value: 'draft', label: 'Taslak' },
   { value: 'hidden', label: 'Gizli' },
+  { value: 'deleted', label: 'Silinenler' },
 ]
 
 export function ItemList({
@@ -99,12 +133,13 @@ export function ItemList({
   const [q, setQ] = useState('')
   const [filter, setFilter] = useState<'all' | ItemState>('all')
   const counts = useMemo(() => {
-    const c: Record<string, number> = { all: items.length }
+    const c: Record<string, number> = { all: items.filter((it) => it.state !== 'deleted').length }
     for (const it of items) c[it.state] = (c[it.state] ?? 0) + 1
     return c
   }, [items])
   const key = (s: string) => s.toLocaleLowerCase('tr')
-  const list = items.filter((it) => (filter === 'all' || it.state === filter) && (!q || key(`${it.title} ${it.desc} ${it.ref} ${it.meta ?? ''}`).includes(key(q))))
+  // Silinenler yalnızca kendi filtresinde görünür
+  const list = items.filter((it) => (filter === 'all' ? it.state !== 'deleted' : it.state === filter) && (!q || key(`${it.title} ${it.desc} ${it.ref} ${it.meta ?? ''}`).includes(key(q))))
 
   const groups = useMemo(() => {
     if (!group) return [{ title: '', items: list }]
@@ -163,7 +198,27 @@ function Row({ it, showGrades, extra }: { it: AdminItem; showGrades: boolean; ex
   const a = useItemActions()
   const st = stateInfo[it.state]
   const hidden = it.state === 'hidden'
-  const canOpen = it.state !== 'draft' && !hidden
+  const deleted = it.state === 'deleted'
+  const canOpen = it.state !== 'draft' && !hidden && !deleted
+
+  if (deleted)
+    return (
+      <li className="flex items-center gap-3 px-3 py-2.5 opacity-70 sm:px-4">
+        <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-paper text-xl ring-1 ring-line grayscale" aria-hidden>
+          {it.emoji}
+        </span>
+        <span className="min-w-0 flex-1">
+          <span className="flex flex-wrap items-center gap-1.5">
+            <span className="truncate text-[15px] font-extrabold text-ink line-through">{it.title}</span>
+            <Badge tone="gray">Silindi</Badge>
+          </span>
+          <span className="mt-0.5 block truncate text-[13px] font-semibold text-ink-soft">{it.desc || it.ref}</span>
+        </span>
+        <button type="button" onClick={() => a.restore(it)} className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg px-2.5 text-[13px] font-extrabold text-ink ring-1 ring-line hover:bg-paper">
+          <Undo2 size={14} /> Geri getir
+        </button>
+      </li>
+    )
 
   return (
     <li className={cx('group relative flex items-center gap-3 px-3 py-2.5 transition hover:bg-paper/60 sm:px-4', hidden && 'opacity-60')}>
@@ -188,6 +243,9 @@ function Row({ it, showGrades, extra }: { it: AdminItem; showGrades: boolean; ex
         </Link>
         <IconButton label={hidden ? 'Geri getir' : 'Sitede gizle'} onClick={() => a.hide(it, !hidden)} className="hidden sm:grid">
           {hidden ? <Eye size={16} /> : <EyeOff size={16} />}
+        </IconButton>
+        <IconButton label="Sil" onClick={() => a.remove(it)} className="hidden hover:bg-bad-soft! hover:text-bad! sm:grid">
+          <Trash2 size={16} />
         </IconButton>
         <div className="relative">
           <IconButton label="Diğer" onClick={() => setMenu((m) => !m)}>
@@ -219,12 +277,10 @@ function Row({ it, showGrades, extra }: { it: AdminItem; showGrades: boolean; ex
                     Orijinale dön
                   </button>
                 )}
-                {it.entry?.origin === 'custom' && (
-                  <button type="button" className={cx(menuItem, 'text-bad hover:bg-bad-soft')} onClick={() => a.remove(it)}>
-                    <Trash2 size={15} />
-                    Kalıcı olarak sil
-                  </button>
-                )}
+                <button type="button" className={cx(menuItem, 'text-bad hover:bg-bad-soft')} onClick={() => a.remove(it)}>
+                  <Trash2 size={15} />
+                  {it.entry?.origin === 'custom' ? 'Kalıcı olarak sil' : 'Sil'}
+                </button>
               </div>
             </>
           )}

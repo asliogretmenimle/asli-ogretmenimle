@@ -49,6 +49,8 @@ const fullDate = (iso: string) => new Date(iso).toLocaleString('tr-TR', { day: '
 
 export function RequestsPage() {
   const toast = useToast()
+  const confirm = useConfirm()
+  const [selected, setSelected] = useState<Set<string>>(new Set())
   const [rows, setRows] = useState<LessonRequest[] | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [filter, setFilter] = useState<'all' | Status>('new')
@@ -97,13 +99,31 @@ export function RequestsPage() {
     setRows((rs) => (rs ?? []).map((r) => (r.id === id ? (data as LessonRequest) : r)))
     return true
   }
-  const remove = async (id: string) => {
-    const { error } = await sb.from('lesson_requests').delete().eq('id', id)
+  const removeMany = async (ids: string[]) => {
+    if (!ids.length) return
+    const { error } = await sb.from('lesson_requests').delete().in('id', ids)
     if (error) return toast(error.message, 'error')
-    setRows((rs) => (rs ?? []).filter((r) => r.id !== id))
-    setOpenId(null)
-    toast('Başvuru silindi')
+    const gone = new Set(ids)
+    setRows((rs) => (rs ?? []).filter((r) => !gone.has(r.id)))
+    setSelected((s) => new Set([...s].filter((id) => !gone.has(id))))
+    if (openId && gone.has(openId)) setOpenId(null)
+    toast(ids.length === 1 ? 'Başvuru silindi' : `${ids.length} başvuru silindi`)
   }
+  const remove = (id: string) => removeMany([id])
+  const askRemove = async (r: LessonRequest) => {
+    if (await confirm({ title: 'Başvuru silinsin mi?', desc: `${r.student_name} (veli: ${r.parent_name}) başvurusu kalıcı olarak silinir.`, confirm: 'Sil', danger: true })) remove(r.id)
+  }
+  const askRemoveSelected = async () => {
+    const ids = [...selected]
+    if (await confirm({ title: `${ids.length} başvuru silinsin mi?`, desc: 'Seçilen başvurular kalıcı olarak silinir. Bu işlem geri alınamaz.', confirm: 'Sil', danger: true })) removeMany(ids)
+  }
+  const toggle = (id: string) =>
+    setSelected((s) => {
+      const n = new Set(s)
+      if (n.has(id)) n.delete(id)
+      else n.add(id)
+      return n
+    })
 
   const exportCsv = () => {
     const cols: [string, (r: LessonRequest) => string | number | null][] = [
@@ -171,13 +191,36 @@ export function RequestsPage() {
               desc={rows.length ? 'Başka bir sekme seçin ya da aramayı temizleyin.' : 'Veliler sitedeki Online Özel Ders sayfasından formu doldurdukça başvurular burada listelenir.'}
             />
           ) : (
+            <>
+            <div className="mb-2 flex min-h-9 flex-wrap items-center gap-2 px-1">
+              <label className="inline-flex cursor-pointer items-center gap-2 text-[13px] font-extrabold text-ink-soft">
+                <input
+                  type="checkbox"
+                  className="size-4 accent-[var(--color-brand)]"
+                  checked={list.every((r) => selected.has(r.id))}
+                  onChange={(e) => setSelected(e.target.checked ? new Set([...selected, ...list.map((r) => r.id)]) : new Set([...selected].filter((id) => !list.some((r) => r.id === id))))}
+                />
+                Tümünü seç
+              </label>
+              {selected.size > 0 && (
+                <>
+                  <span className="text-[13px] font-bold text-ink-soft">· {selected.size} seçili</span>
+                  <Button size="sm" variant="danger" icon={<Trash2 size={14} />} onClick={askRemoveSelected} className="ml-auto">
+                    Seçilenleri sil
+                  </Button>
+                </>
+              )}
+            </div>
             <ul className="divide-y divide-line overflow-hidden rounded-2xl bg-white ring-1 ring-line">
               {list.map((r) => (
-                <li key={r.id}>
+                <li key={r.id} className={cx('group flex items-start transition hover:bg-paper/60', openId === r.id && 'bg-brand-soft/40', selected.has(r.id) && 'bg-brand-soft/25')}>
+                  <label className="grid shrink-0 cursor-pointer place-items-center self-stretch pl-4" aria-label="Seç">
+                    <input type="checkbox" className="size-4 accent-[var(--color-brand)]" checked={selected.has(r.id)} onChange={() => toggle(r.id)} />
+                  </label>
                   <button
                     type="button"
                     onClick={() => setOpenId(r.id)}
-                    className={cx('flex w-full items-start gap-3 px-4 py-3 text-left transition hover:bg-paper/60', openId === r.id && 'bg-brand-soft/40')}
+                    className="flex min-w-0 flex-1 items-start gap-3 py-3 pr-2 pl-3 text-left"
                   >
                     <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-paper text-sm font-black text-ink ring-1 ring-line">{r.grade}.</span>
                     <span className="min-w-0 flex-1">
@@ -192,9 +235,13 @@ export function RequestsPage() {
                     </span>
                     <span className="shrink-0 text-xs font-bold text-ink-soft">{timeAgo(r.created_at)}</span>
                   </button>
+                  <IconButton label="Sil" onClick={() => askRemove(r)} className="mt-3 mr-3 hover:bg-bad-soft! hover:text-bad!">
+                    <Trash2 size={16} />
+                  </IconButton>
                 </li>
               ))}
             </ul>
+            </>
           )}
         </div>
 
