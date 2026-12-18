@@ -60,19 +60,32 @@ export function ExamSettingsCard({ value, onChange, disabled }: { value: ExamSet
 }
 
 /** Kitapçık önizlemesi */
-export function ExamPreview({ d }: { d: ExamDoc }) {
+/** `writing`: belge canlı yazılıyor; boş sorular yer tutucu, cevabı gelmemiş soru "yazılıyor" görünür */
+export function ExamPreview({ d, writing }: { d: ExamDoc; writing?: boolean }) {
   return (
     <div className="space-y-5">
-      <p className="rounded-xl bg-paper p-3 text-sm font-semibold whitespace-pre-line text-ink-soft">{d.instructions}</p>
-      {d.questions.map((q, i) => (
-        <div key={i} className="rounded-2xl p-4 ring-1 ring-line">
-          <div className="mb-2 flex flex-wrap gap-1.5">
-            <Badge tone="blue">{q.outcome}</Badge>
-            <Badge tone={q.difficulty === 'zor' ? 'red' : q.difficulty === 'orta' ? 'amber' : 'green'}>{q.difficulty}</Badge>
+      {d.instructions && <p className="rounded-xl bg-paper p-3 text-sm font-semibold whitespace-pre-line text-ink-soft">{d.instructions}</p>}
+      {d.questions.map((q, i) =>
+        writing && !q.text ? (
+          <div key={i} className="flex gap-3 rounded-2xl border border-dashed border-line p-4">
+            <span className="font-black text-ink-soft">{i + 1}.</span>
+            <div className="flex-1 space-y-2">
+              <div className="h-3 w-3/4 animate-pulse rounded bg-paper" />
+              <div className="h-3 w-1/2 animate-pulse rounded bg-paper" />
+            </div>
           </div>
-          <QuestionBlock q={q} i={i} reveal={{ answer: q.answer ?? 0, explain: q.explain }} />
-        </div>
-      ))}
+        ) : (
+          <div key={i} className={writing && q.answer === undefined ? 'rounded-2xl p-4 ring-2 ring-brand/40' : 'rounded-2xl p-4 ring-1 ring-line'}>
+            {q.outcome && (
+              <div className="mb-2 flex flex-wrap gap-1.5">
+                <Badge tone="blue">{q.outcome}</Badge>
+                <Badge tone={q.difficulty === 'zor' ? 'red' : q.difficulty === 'orta' ? 'amber' : 'green'}>{q.difficulty}</Badge>
+              </div>
+            )}
+            <QuestionBlock q={q} i={i} reveal={q.answer === undefined ? undefined : { answer: q.answer, explain: q.explain }} />
+          </div>
+        ),
+      )}
     </div>
   )
 }

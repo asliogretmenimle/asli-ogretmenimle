@@ -9,7 +9,7 @@ import { interactionMeta } from '../../interactions/meta'
 import { toolMeta } from '../../manipulatives/meta'
 import { guideIndex } from '../../data/guideIndex'
 import { GUIDES_PATH } from '../../lib/seo'
-import type { ExamDoc } from '../../components/exam/exam'
+import type { ExamDoc } from '../../components/exam/score'
 
 export type DocKind = 'plan' | 'exam'
 
@@ -49,8 +49,12 @@ export interface DocMessage {
   role: 'user' | 'assistant' | 'error'
   text: string
   at: string
-  /** Devam eden üretimin iş kimliği */
+  /** Devam eden üretimin anahtarı (eski kayıtlarda tek iş kimliği) */
   pending?: string
+  /** Üretimin iş kimlikleri; paralel denemede parça sırasıyla (null: henüz başlamadı) */
+  jobs?: (string | null)[]
+  /** Paralel (parçalı) deneme üretimi: süre ve yönerge ayarlardan gelir */
+  split?: boolean
   /** Hata mesajında: kurtarılabilir iş */
   job?: string
   prompt?: string
@@ -174,6 +178,95 @@ export function examContext(s: ExamSettings) {
     `KAZANIMLAR (soruları yalnızca bunlara dağıt):\n${outcomeLines(s.grade, s.outcomes.length ? s.outcomes : undefined).join('\n')}`,
   ].join('\n\n')
 }
+
+// ---------------------------------------------------------------------------
+// Paralel deneme üretimi
+// ---------------------------------------------------------------------------
+// Bir modelin 20 soruyu tek seferde düşünüp yazması ~3 dakika sürer (düşünme süresi soru sayısıyla
+// büyür). Düşünme düzeyini düşürmek cevap anahtarını bozar; bu yüzden deneme ~4 soruluk parçalara
+// bölünür ve parçalar aynı anda, aynı düzeyde üretilir. Her parçaya farklı kazanımlar, zorluklar ve
+// doğru cevap harfleri verilir: sorular tekrar etmez, harfler dengeli dağılır.
+
+export type Difficulty = 'kolay' | 'orta' | 'zor'
+export interface ExamPart {
+  /** 1'den başlayan soru aralığı */
+  from: number
+  to: number
+  outcomes: string[]
+  difficulty: Difficulty[]
+  answers: string[]
+}
+
+/** Toplamı n olan en büyük kalan yuvarlaması */
+function apportion(weights: number[], n: number) {
+  const sum = weights.reduce((a, b) => a + b, 0) || 1
+  const raw = weights.map((w) => (w / sum) * n)
+  const out = raw.map(Math.floor)
+  const order = raw.map((r, i) => [r - Math.floor(r), i] as const).sort((a, b) => b[0] - a[0])
+  for (let k = 0; out.reduce((a, b) => a + b, 0) < n; k++) out[order[k % order.length][1]]++
+  return out
+}
+
+export function examParts(s: ExamSettings, rand: () => number = Math.random): ExamPart[] {
+  const n = Math.max(1, s.count)
+  const k = n <= 5 ? 1 : Math.min(8, Math.ceil(n / 4))
+  const sizes = apportion(Array(k).fill(1), n)
+  // Zorluklar: kolaydan zora sıralı liste parçalara sırayla dağıtılır (her parçada karışık)
+  const [ko, or, zo] = apportion([s.mix.kolay, s.mix.orta, s.mix.zor], n)
+  const diffs: Difficulty[] = [...Array(ko).fill('kolay'), ...Array(or).fill('orta'), ...Array(zo).fill('zor')]
+  const byPart: Difficulty[][] = sizes.map(() => [])
+  let p = 0
+  for (const d of diffs) {
+    while (byPart[p].length >= sizes[p]) p = (p + 1) % k
+    byPart[p].push(d)
+    p = (p + 1) % k
+  }
+  // Cevap harfleri: dengeli liste, karıştırılmış
+  const letters = Array.from({ length: n }, (_, i) => 'ABCD'[i % 4])
+  for (let i = letters.length - 1; i > 0; i--) {
+    const j = Math.floor(rand() * (i + 1))
+    ;[letters[i], letters[j]] = [letters[j], letters[i]]
+  }
+  // Kazanımlar: müfredat sırasıyla ardışık dilimler (az kazanım varsa parçalar paylaşır)
+  const all = themesByGrade(s.grade).flatMap((th) => th.outcomes.map((o) => o.code))
+  const codes = s.outcomes.length ? all.filter((c) => s.outcomes.includes(c)) : all
+  const cuts = apportion(sizes, codes.length)
+  let from = 1
+  let oi = 0
+  return sizes.map((size, i) => {
+    const own = codes.slice(oi, oi + cuts[i])
+    oi += cuts[i]
+    const part: ExamPart = {
+      from,
+      to: from + size - 1,
+      outcomes: own.length ? own : [codes[i % Math.max(1, codes.length)]].filter(Boolean),
+      difficulty: byPart[i].sort((a, b) => ['kolay', 'orta', 'zor'].indexOf(a) - ['kolay', 'orta', 'zor'].indexOf(b)),
+      answers: letters.slice(from - 1, from - 1 + size),
+    }
+    from += size
+    return part
+  })
+}
+
+/** Bir parçanın bağlamı: yalnızca kendi soruları, kazanımları, zorlukları ve cevap harfleri */
+export function examPartContext(s: ExamSettings, part: ExamPart, total: number) {
+  const size = part.to - part.from + 1
+  return [
+    `SINIF: ${s.grade}. sınıf`,
+    `SORU SAYISI: ${size}`,
+    total > size
+      ? `BU İSTEK: ${total} soruluk denemenin ${part.from}–${part.to}. soruları. Diğer sorular başka kazanımlardan ayrıca yazılıyor; yalnızca bu ${size} soruyu yaz.`
+      : '',
+    `ZORLUKLAR (sırayla): ${part.difficulty.join(', ')}`,
+    `DOĞRU CEVAP HARFLERİ (sırayla; her sorunun doğru seçeneği bu harfte olsun): ${part.answers.join(', ')}`,
+    `KAZANIMLAR (soruları yalnızca bunlara dağıt):\n${outcomeLines(s.grade, part.outcomes).join('\n')}`,
+  ]
+    .filter(Boolean)
+    .join('\n\n')
+}
+
+export const examInstructions = (s: Pick<ExamSettings, 'count' | 'durationMin'>) =>
+  `Bu deneme ${s.count} sorudan oluşmaktadır ve süre ${s.durationMin} dakikadır. Her sorunun yalnızca bir doğru cevabı vardır. Üç yanlış cevap bir doğru cevabı götürür. Cevaplarınızı cevap alanına işaretleyiniz.`
 
 export const defaultExamSettings = (): ExamSettings => ({ grade: 8, outcomes: [], count: 20, durationMin: 40, mix: { kolay: 3, orta: 5, zor: 2 } })
 

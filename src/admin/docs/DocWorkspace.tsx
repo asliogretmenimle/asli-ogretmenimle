@@ -9,18 +9,21 @@ import { Link, useParams } from 'react-router-dom'
 import { ArrowUp, ChevronLeft, Download, FileDown, LoaderCircle, RotateCcw, Sparkles, TriangleAlert } from 'lucide-react'
 import { grades } from '../../data/curriculum'
 import type { Grade } from '../../data/types'
-import { cleanExam, type ExamDoc } from '../../components/exam/exam'
+import type { ExamDoc } from '../../components/exam/exam'
 import { PrintHost, printDocument } from '../../components/print'
-import { studioCall } from '../api'
 import { sb } from '../supabase'
 import { Button, Card, Empty, Select, Tabs, cx, inputCls, useToast } from '../ui'
 import { useImageAttach } from '../studio/parts'
-import { recordUsage, type OpenAIUsage } from '../studio/usage'
+import { recordUsage } from '../studio/usage'
+import { fillPlan, mergeExam, partialDoc, partSizes, streamJob, thoughtTitle, type JobOutcome, type JobPhase } from './live'
 import { ExamPreview, ExamPublish, ExamResults, ExamSettingsCard, examPrintActions } from './ExamPanel'
 import { ParentNote, PlanBody, WorksheetBody, WorksheetKey } from './PlanView'
 import {
   defaultExamSettings,
   examContext,
+  examInstructions,
+  examPartContext,
+  examParts,
   isExam,
   isPlan,
   kindInfo,
@@ -33,10 +36,17 @@ import {
   type PlanDoc,
 } from './model'
 
-const POLL_MS = 2500
-const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms))
+interface LivePart {
+  text: string
+  thought: string
+  phase: JobPhase
+}
+interface Live {
+  split: boolean
+  parts: LivePart[]
+}
 
-type Poll = { status: string; result?: { reply?: string; doc?: PlanDoc | ExamDoc | null }; error?: string; usage?: OpenAIUsage | null; model?: string | null; effort?: string | null }
+const examSettingsOf = (r: AiDoc | null): ExamSettings => ({ ...defaultExamSettings(), ...((r?.settings ?? {}) as Partial<ExamSettings>) })
 
 const CHIPS: Record<DocKind, string[]> = {
   plan: [
@@ -55,12 +65,13 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
   const ref = useRef<AiDoc | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [draft, setDraft] = useState('')
-  const [busy, setBusy] = useState<{ job: string; at: number } | null>(null)
+  const [busy, setBusy] = useState<{ at: number } | null>(null)
+  const [live, setLive] = useState<Live | null>(null)
   const [elapsed, setElapsed] = useState(0)
   const [tab, setTab] = useState('main')
   const alive = useRef(true)
   const chain = useRef<Promise<void>>(Promise.resolve())
-  const chatEnd = useRef<HTMLDivElement>(null)
+  const chatList = useRef<HTMLDivElement>(null)
   const att = useImageAttach()
 
   useEffect(() => {
@@ -93,80 +104,154 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
   const planGrade = (settings.grade ?? 6) as Grade
 
   // ---------------------------------------------------------------- üretim
-  const finish = async (job: string, p: Poll, prompt: string) => {
-    if (p.usage) recordUsage({ responseId: job, usage: p.usage, model: p.model, effort: p.effort, mode: kind, docId: id })
-    if (p.status === 'completed' && p.result) {
-      const raw = p.result.doc ?? null
-      const doc = raw && kind === 'exam' && isExam(raw) ? cleanExam(raw) : raw
-      await patch((r) => ({
-        ...r,
-        doc: doc ?? r.doc,
-        title: doc?.title && (!r.doc || r.title === 'Yeni belge') ? doc.title : r.title,
-        messages: [...r.messages.filter((m) => m.pending !== job && m.job !== job), { role: 'assistant', text: p.result!.reply || 'Hazır.', at: nowIso() }],
-      }))
-      if (doc) setTab('main')
-    } else {
-      await patch((r) => ({
-        ...r,
-        messages: [...r.messages.filter((m) => m.pending !== job && m.job !== job), { role: 'error', text: p.error ?? 'Üretim başarısız oldu.', at: nowIso(), prompt }],
-      }))
-    }
-    setBusy(null)
+  // Model yazdıkça belge sağda canlı oluşur. Deneme sıfırdan üretilirken ~4 soruluk parçalar aynı
+  // anda yazılır (bkz. examParts): süre yarıdan fazla kısalır, kalite (düşünme düzeyi) aynı kalır.
+  const liveRef = useRef<Live | null>(null)
+  const flushTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const scheduleLive = () => {
+    if (flushTimer.current) return
+    flushTimer.current = setTimeout(() => {
+      flushTimer.current = null
+      if (alive.current && liveRef.current) setLive({ ...liveRef.current, parts: liveRef.current.parts.map((p) => ({ ...p })) })
+    }, 150)
   }
 
-  const poll = async (job: string, prompt: string) => {
-    let fails = 0
-    while (alive.current) {
-      await sleep(POLL_MS)
-      if (!alive.current) return
-      try {
-        const p = await studioCall<Poll>({ action: 'poll', id: job })
-        fails = 0
-        if (p.status === 'completed' || p.status === 'failed') return finish(job, p, prompt)
-      } catch (e) {
-        if (++fails >= 5) {
-          // İş OpenAI'de sürüyor olabilir: kimliği sakla, "Sonucu kurtar" ile alınabilsin
-          await patch((r) => ({
-            ...r,
-            messages: [...r.messages.filter((m) => m.pending !== job), { role: 'error', text: `Bağlantı sorunu: ${(e as Error).message}`, at: nowIso(), prompt, job }],
-          }))
-          return setBusy(null)
-        }
+  const setPendingJob = (key: string, i: number, job: string) =>
+    patch((r) => ({
+      ...r,
+      messages: r.messages.map((m) => {
+        if (m.pending !== key) return m
+        const jobs = [...(m.jobs ?? [])]
+        jobs[i] = job
+        return { ...m, jobs }
+      }),
+    }))
+
+  /** Parçaları (ya da tek işi) canlı izler, bitince belgeyi kaydeder */
+  const execute = async (opts: { key: string; prompt: string; split: boolean; starts: (Record<string, unknown> | null)[]; resume: (string | null)[]; settings: ExamSettings }) => {
+    const { key, prompt, split } = opts
+    const count = Math.max(opts.starts.length, opts.resume.length)
+    liveRef.current = { split, parts: Array.from({ length: count }, () => ({ text: '', thought: '', phase: 'connecting' as JobPhase })) }
+    setLive(liveRef.current)
+    setTab('main')
+    const ids: (string | null)[] = Array.from({ length: count }, (_, i) => opts.resume[i] ?? null)
+
+    const runPart = async (i: number): Promise<JobOutcome> => {
+      const hooks = {
+        alive: () => alive.current,
+        onId: (id: string) => {
+          ids[i] = id
+          setPendingJob(key, i, id)
+          const p = liveRef.current?.parts[i]
+          if (p && p.phase === 'connecting') p.phase = 'thinking'
+          scheduleLive()
+        },
+        onThought: (t: string) => {
+          const p = liveRef.current?.parts[i]
+          if (!p) return
+          p.thought = t
+          if (p.phase === 'connecting') p.phase = 'thinking'
+          scheduleLive()
+        },
+        onText: (t: string) => {
+          const p = liveRef.current?.parts[i]
+          if (!p) return
+          p.text = t
+          p.phase = 'writing'
+          scheduleLive()
+        },
       }
+      const start = opts.starts[i] ?? null
+      if (!start && !ids[i]) return { status: 'failed', error: 'Üretim yarıda kaldı.' }
+      let out = await streamJob(ids[i] ? null : start, ids[i], hooks)
+      // Başlatılan bir parça başarısız olursa bir kez yeniden dene (diğer parçalar beklemez)
+      if (out.status === 'failed' && start && alive.current) {
+        const p = liveRef.current?.parts[i]
+        if (p) Object.assign(p, { text: '', thought: '', phase: 'connecting' })
+        ids[i] = null
+        out = await streamJob(start, null, hooks)
+      }
+      const p = liveRef.current?.parts[i]
+      if (p) p.phase = out.status === 'completed' ? 'done' : 'error'
+      scheduleLive()
+      if (ids[i] && out.usage) recordUsage({ responseId: ids[i]!, usage: out.usage, model: out.model, effort: out.effort, mode: kind, docId: id })
+      return out
     }
+
+    const outs = await Promise.all(Array.from({ length: count }, (_, i) => runPart(i)))
+    if (!alive.current) return
+    if (flushTimer.current) clearTimeout(flushTimer.current)
+    flushTimer.current = null
+    liveRef.current = null
+
+    const done = outs.filter((o) => o.status === 'completed')
+    const lost = outs.some((o) => o.status === 'lost')
+    const firstError = outs.find((o) => o.status !== 'completed')?.error
+    const drop = (r: AiDoc) => r.messages.filter((m) => m.pending !== key)
+    const errorMsg = (text: string): DocMessage => ({ role: 'error', text, at: nowIso(), prompt, ...(lost ? { jobs: ids, split, job: ids.find(Boolean) ?? undefined } : {}) })
+
+    if (!done.length) {
+      setLive(null)
+      setBusy(null)
+      await patch((r) => ({ ...r, messages: [...drop(r), errorMsg(firstError ?? 'Üretim başarısız oldu.')] }))
+      return
+    }
+
+    let doc: PlanDoc | ExamDoc | null = null
+    let reply = ''
+    if (split) {
+      const s = opts.settings
+      doc = mergeExam(outs.map((o) => (o.status === 'completed' ? (o.result?.doc as Record<string, unknown> | null) : null)), { grade: s.grade, durationMin: s.durationMin, instructions: examInstructions(s) })
+      reply = `${doc.questions.length} soruluk deneme hazır.`
+    } else {
+      const raw = done[0].result?.doc ?? null
+      doc = raw ? (kind === 'exam' ? mergeExam([raw as Record<string, unknown>], { grade: opts.settings.grade, durationMin: opts.settings.durationMin }) : (raw as PlanDoc)) : null
+      reply = done[0].result?.reply || 'Hazır.'
+    }
+    const missing = outs.length - done.length
+    await patch((r) => ({
+      ...r,
+      doc: doc ?? r.doc,
+      title: doc?.title && (!r.doc || r.title === 'Yeni belge') ? doc.title : r.title,
+      messages: [
+        ...drop(r),
+        { role: 'assistant', text: reply, at: nowIso() },
+        ...(missing ? [errorMsg(`${missing} bölüm üretilemedi; deneme eksik kaldı. Eksik soruları sohbetten isteyebilirsiniz.`)] : []),
+      ],
+    }))
+    setLive(null)
+    setBusy(null)
   }
 
   const run = async (prompt: string, images: string[] = []) => {
     const r = ref.current
     if (!r || busy || !prompt.trim()) return
     const history = r.messages.filter((m) => (m.role === 'user' || m.role === 'assistant') && !m.pending && m.text.trim()).map((m) => ({ role: m.role, text: m.text }))
-    const withUser: AiDoc = { ...r, messages: [...r.messages, { role: 'user', text: prompt, at: nowIso() }] }
-    save(withUser)
-    setBusy({ job: '', at: Date.now() })
-    try {
-      const context = kind === 'exam' ? examContext(examSettings) : planContext({ grade: planGrade })
-      const { id: job } = await studioCall<{ id: string }>({ action: 'start', mode: kind, prompt, history, current: r.doc, context, images, doc: r.id })
-      setBusy({ job, at: Date.now() })
-      await save({ ...withUser, messages: [...withUser.messages, { role: 'assistant', text: '', at: nowIso(), pending: job, prompt }] })
-      await poll(job, prompt)
-    } catch (e) {
-      setBusy(null)
-      await save({ ...withUser, messages: [...withUser.messages, { role: 'error', text: (e as Error).message, at: nowIso(), prompt }] })
-    }
+    const key = `run-${Date.now()}`
+    const settingsNow = examSettingsOf(r)
+    // Sıfırdan deneme: parçalara böl; var olan belgede değişiklik: tek iş (belgeyi bütün görür)
+    const split = kind === 'exam' && !r.doc
+    const base = { action: 'start', mode: kind, prompt, history, images, doc: r.id }
+    const starts = split
+      ? examParts(settingsNow).map((part) => ({ ...base, current: null, context: examPartContext(settingsNow, part, settingsNow.count) }))
+      : [{ ...base, current: r.doc, context: kind === 'exam' ? examContext(settingsNow) : planContext({ grade: planGrade }) }]
+    setBusy({ at: Date.now() })
+    await save({
+      ...r,
+      messages: [...r.messages, { role: 'user', text: prompt, at: nowIso() }, { role: 'assistant', text: '', at: nowIso(), pending: key, jobs: starts.map(() => null), split, prompt }],
+    })
+    await execute({ key, prompt, split, starts, resume: [], settings: settingsNow })
   }
 
-  const recover = async (job: string, prompt: string) => {
-    if (busy) return
-    setBusy({ job, at: Date.now() })
-    try {
-      const p = await studioCall<Poll>({ action: 'poll', id: job })
-      if (p.status === 'completed' || p.status === 'failed') return await finish(job, p, prompt)
-      await patch((r) => ({ ...r, messages: [...r.messages.filter((m) => m.job !== job), { role: 'assistant', text: '', at: nowIso(), pending: job, prompt }] }))
-      await poll(job, prompt)
-    } catch (e) {
-      setBusy(null)
-      toast(`Sonuç kurtarılamadı: ${(e as Error).message}`, 'error')
-    }
+  /** Kopan ya da sayfa kapanırken süren üretimi kaldığı yerden izle */
+  const resume = async (m: DocMessage, replace: 'pending' | 'error') => {
+    const jobs = m.jobs ?? (m.pending && !m.pending.startsWith('run-') ? [m.pending] : m.job ? [m.job] : [])
+    if (!jobs.length) return
+    const key = replace === 'pending' && m.pending ? m.pending : `run-${Date.now()}`
+    setBusy({ at: replace === 'pending' ? new Date(m.at).getTime() : Date.now() })
+    if (replace === 'error')
+      await patch((r) => ({ ...r, messages: [...r.messages.filter((x) => !(x.role === 'error' && x.at === m.at)), { role: 'assistant', text: '', at: nowIso(), pending: key, jobs, split: m.split, prompt: m.prompt }] }))
+    await execute({ key, prompt: m.prompt ?? '', split: !!m.split, starts: [], resume: jobs, settings: examSettingsOf(ref.current) })
   }
 
   const send = () => {
@@ -193,9 +278,8 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
         setRow(r)
         const last = r.messages[r.messages.length - 1]
         if (last?.pending) {
-          // Sayfa yeniden açıldı: devam eden üretimi izlemeyi sürdür
-          setBusy({ job: last.pending, at: new Date(last.at).getTime() })
-          poll(last.pending, last.prompt ?? '')
+          // Sayfa yeniden açıldı: devam eden üretimi baştan oynatarak izlemeyi sürdür
+          resume(last, 'pending')
         }
       })
     return () => {
@@ -210,7 +294,8 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
   }, [busy])
 
   useEffect(() => {
-    chatEnd.current?.scrollIntoView({ behavior: 'smooth', block: 'end' })
+    const el = chatList.current
+    if (el) el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
   }, [row?.messages.length, busy])
 
   if (loadError) return <Empty title="Belge açılamadı" desc={loadError} action={<Link to={`/yonetim/${info.path}`} className="font-extrabold text-brand">{info.plural}</Link>} />
@@ -221,9 +306,25 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
       </div>
     )
 
-  const doc = row.doc
+  // Üretim sürerken belge canlı (yarım) hâliyle gösterilir; henüz yazı yoksa mevcut belge kalır
+  const liveDoc: PlanDoc | ExamDoc | null = !live
+    ? null
+    : kind === 'plan'
+      ? (() => {
+          const d = partialDoc(live.parts[0]?.text ?? '')
+          return d ? fillPlan(d) : null
+        })()
+      : (() => {
+          const ds = live.parts.map((p) => partialDoc(p.text))
+          if (!ds.some(Boolean)) return null
+          return live.split
+            ? mergeExam(ds, { grade: examSettings.grade, durationMin: examSettings.durationMin, instructions: examInstructions(examSettings) }, partSizes(examSettings.count, live.parts.length))
+            : mergeExam(ds, { grade: examSettings.grade, durationMin: examSettings.durationMin })
+        })()
+  const doc = liveDoc ?? row.doc
   const plan = isPlan(doc) ? doc : null
   const exam = isExam(doc) ? doc : null
+  const status = live ? liveStatus(live, kind, liveDoc) : null
   const visible = row.messages.filter((m) => !m.pending)
 
   const tabs =
@@ -240,7 +341,7 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
           { value: 'publish', label: 'Yayın' },
         ]
 
-  const printActions = plan
+  const printActions = live ? [] : plan
     ? [
         { label: 'Ders planı', run: () => printDocument(`${plan.title} - Ders planı`, <PlanBody d={plan} print />) },
         { label: 'Çalışma kâğıdı', run: () => printDocument(`${plan.worksheet.title} - Çalışma kağıdı`, <WorksheetBody d={plan} print />) },
@@ -259,6 +360,7 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
           <ChevronLeft size={16} /> {info.plural}
         </Link>
         <input
+          key={row.title}
           defaultValue={row.title}
           onBlur={(e) => e.target.value.trim() && e.target.value !== row.title && patch((r) => ({ ...r, title: e.target.value.trim().slice(0, 200) }))}
           className="min-w-0 flex-1 rounded-xl bg-transparent px-2 py-1 text-xl font-black outline-none focus:bg-white focus:ring-1 focus:ring-line"
@@ -271,10 +373,10 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
         ))}
       </div>
 
-      <div className="grid gap-4 lg:grid-cols-[minmax(320px,400px)_1fr]">
-        {/* Sol: ayarlar + sohbet */}
-        <div className="space-y-4">
-          <Card pad>
+      <div className="grid gap-4 lg:grid-cols-[minmax(320px,400px)_1fr] lg:items-start">
+        {/* Sol: ayarlar + sohbet; geniş ekranda sabit, belge sağda kayar */}
+        <div className="space-y-4 lg:sticky lg:top-8 lg:flex lg:h-[calc(100dvh-4rem)] lg:flex-col lg:gap-4 lg:space-y-0">
+          <Card pad className="lg:max-h-[45%] lg:shrink-0 lg:overflow-y-auto">
             {kind === 'exam' ? (
               <ExamSettingsCard value={examSettings} disabled={!!busy} onChange={(v) => patch((r) => ({ ...r, settings: v }))} />
             ) : (
@@ -285,8 +387,8 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
             )}
           </Card>
 
-          <Card pad>
-            <div className="max-h-[50vh] space-y-3 overflow-auto">
+          <section className="flex flex-col rounded-2xl bg-white p-5 shadow-[var(--shadow-card)] ring-1 ring-line lg:min-h-0 lg:flex-1">
+            <div ref={chatList} className="max-h-[50vh] space-y-3 overflow-auto lg:max-h-none lg:min-h-0 lg:flex-1">
               {!visible.length && (
                 <div className="space-y-2">
                   <p className="text-sm font-semibold text-ink-soft">{info.desc}</p>
@@ -310,7 +412,7 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
                     {!busy && (
                       <div className="mt-2 flex flex-wrap gap-2">
                         {m.job && (
-                          <Button size="sm" variant="secondary" icon={<Download size={14} />} onClick={() => recover(m.job!, m.prompt ?? '')}>
+                          <Button size="sm" variant="secondary" icon={<Download size={14} />} onClick={() => resume(m, 'error')}>
                             Sonucu kurtar
                           </Button>
                         )}
@@ -329,13 +431,19 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
                 ),
               )}
               {busy && (
-                <div className="flex items-center gap-2 rounded-2xl bg-brand-soft px-3 py-2 text-sm font-bold text-brand-ink">
-                  <LoaderCircle size={16} className="animate-spin" /> Hazırlanıyor… {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}
+                <div className="rounded-2xl bg-brand-soft px-3 py-2 text-sm font-bold text-brand-ink">
+                  <p className="flex items-center gap-2">
+                    <LoaderCircle size={16} className="shrink-0 animate-spin" />
+                    <span className="min-w-0 flex-1">{status?.label ?? 'Hazırlanıyor…'}</span>
+                    <span className="tabular-nums">
+                      {Math.floor(elapsed / 60)}:{String(elapsed % 60).padStart(2, '0')}
+                    </span>
+                  </p>
+                  {status?.thought && <p className="mt-1 truncate pl-6 text-xs font-semibold opacity-75">{status.thought}</p>}
                 </div>
               )}
-              <div ref={chatEnd} />
             </div>
-            <div className="mt-3">
+            <div className="mt-3 shrink-0">
               {att.thumbs && <div className="mb-2">{att.thumbs}</div>}
               <div className="flex items-end gap-2 rounded-2xl bg-white p-2 ring-1 ring-line focus-within:ring-2 focus-within:ring-brand">
                 {att.button()}
@@ -359,27 +467,95 @@ export function DocWorkspace({ kind }: { kind: DocKind }) {
               </div>
               {att.picker}
             </div>
-          </Card>
+          </section>
         </div>
 
         {/* Sağ: belge */}
         <Card pad>
+          {live && status && <LiveBar live={live} status={status} />}
           {!doc ? (
             <Empty icon={<Sparkles size={28} />} title="Henüz belge yok" desc={busy ? 'Hazırlanıyor; sayfadan ayrılsanız da üretim sürer.' : 'Soldan isteğinizi yazın.'} />
           ) : (
-            <div className="space-y-4">
-              <Tabs value={tab} onChange={setTab} tabs={tabs} />
+            <div className={cx('space-y-4', live && !liveDoc && 'opacity-50')}>
+              <Tabs value={tab} onChange={setTab} tabs={live ? tabs.filter((t) => t.value !== 'results' && t.value !== 'publish') : tabs} />
               {plan && tab === 'main' && <PlanBody d={plan} />}
               {plan && tab === 'sheet' && <WorksheetBody d={plan} />}
               {plan && tab === 'key' && <WorksheetKey d={plan} />}
               {plan && tab === 'parent' && <ParentNote d={plan} />}
-              {exam && tab === 'main' && <ExamPreview d={exam} />}
+              {exam && tab === 'main' && <ExamPreview d={exam} writing={!!liveDoc} />}
               {exam && tab === 'results' && <ExamResults row={row} d={exam} />}
               {exam && tab === 'publish' && <ExamPublish row={row} onSaved={(x) => { const n = { ...row, ...x }; ref.current = n; setRow(n) }} />}
             </div>
           )}
         </Card>
       </div>
+    </div>
+  )
+}
+
+// ---------------------------------------------------------------------------
+// Canlı ilerleme
+// ---------------------------------------------------------------------------
+
+interface LiveStatus {
+  label: string
+  thought: string | null
+  /** Paralel denemede: tamamlanan / toplam soru */
+  done?: number
+  total?: number
+}
+
+function liveStatus(live: Live, kind: DocKind, d: PlanDoc | ExamDoc | null): LiveStatus {
+  const writing = live.parts.some((p) => p.phase === 'writing' || p.phase === 'done')
+  const thinking = live.parts.filter((p) => p.phase === 'thinking' || p.phase === 'connecting')
+  const thought = thinking.map((p) => thoughtTitle(p.thought)).find(Boolean) ?? null
+  if (kind === 'exam' && isExam(d)) {
+    const total = d.questions.length
+    const done = d.questions.filter((q) => q.answer !== undefined).length
+    return { label: writing ? `Sorular yazılıyor · ${done}/${total}` : 'Düşünüyor…', thought, done, total }
+  }
+  if (kind === 'plan' && isPlan(d) && writing) {
+    const where = d.parentNote
+      ? 'Veli notu yazılıyor'
+      : d.worksheet.sections.length
+        ? 'Çalışma kâğıdı yazılıyor'
+        : d.sessions.length
+          ? `${d.sessions.length}. oturum yazılıyor`
+          : 'Plan yazılıyor'
+    return { label: where, thought: null }
+  }
+  return { label: live.parts.some((p) => p.phase === 'connecting') && !thinking.some((p) => p.phase === 'thinking') ? 'Bağlanıyor…' : 'Düşünüyor…', thought }
+}
+
+function LiveBar({ live, status }: { live: Live; status: LiveStatus }) {
+  const pct = status.total ? Math.round(((status.done ?? 0) / status.total) * 100) : null
+  return (
+    <div className="mb-4 space-y-2 rounded-2xl bg-brand-soft p-3 text-sm font-bold text-brand-ink">
+      <p className="flex items-center gap-2">
+        <LoaderCircle size={16} className="shrink-0 animate-spin" />
+        <span className="min-w-0 flex-1">{status.label}</span>
+      </p>
+      {status.thought && <p className="truncate pl-6 text-xs font-semibold opacity-75">{status.thought}</p>}
+      {pct !== null && (
+        <div className="h-1.5 overflow-hidden rounded-full bg-white/70">
+          <div className="h-full rounded-full bg-brand transition-[width] duration-500" style={{ width: `${pct}%` }} />
+        </div>
+      )}
+      {live.split && live.parts.length > 1 && (
+        <div className="flex flex-wrap gap-1.5 pl-6">
+          {live.parts.map((p, i) => (
+            <span
+              key={i}
+              className={cx(
+                'rounded-full px-2 py-0.5 text-[11px] font-extrabold ring-1',
+                p.phase === 'done' ? 'bg-white text-ok ring-green-200' : p.phase === 'error' ? 'bg-white text-red-700 ring-red-200' : p.phase === 'writing' ? 'bg-white ring-brand/40' : 'bg-white/60 opacity-70 ring-transparent',
+              )}
+            >
+              {i + 1}. bölüm · {p.phase === 'done' ? 'hazır' : p.phase === 'error' ? 'hata' : p.phase === 'writing' ? 'yazıyor' : 'düşünüyor'}
+            </span>
+          ))}
+        </div>
+      )}
     </div>
   )
 }

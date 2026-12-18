@@ -79,7 +79,7 @@ export function QuestionBlock({
         })}
       </ol>
       {reveal?.explain && (
-        <p className="mt-2 rounded-xl bg-cream px-3 py-2 text-sm font-semibold text-ink">
+        <p className="mt-2 rounded-xl bg-cream px-3 py-2 text-sm font-semibold whitespace-pre-line text-ink">
           <span className="font-black">Çözüm: </span>
           <MathText text={reveal.explain} />
         </p>
@@ -196,7 +196,7 @@ export function ExamKeyPrint({ doc }: { doc: ExamDoc }) {
             <span className="font-black">
               {i + 1}. ({LETTERS[q.answer ?? 0]}) · {q.outcome} · {q.difficulty}:
             </span>{' '}
-            <MathText text={q.explain ?? ''} />
+            <MathText text={q.explain ?? ''} className="whitespace-pre-line" />
           </li>
         ))}
       </ol>

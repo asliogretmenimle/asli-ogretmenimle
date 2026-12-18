@@ -8,6 +8,9 @@
 import { SUPABASE_URL } from '../../cms/config'
 import { sb } from '../supabase'
 import type { StudioMeta } from './model'
+import { parsePartialJson } from './partialJson'
+
+export { parsePartialJson }
 
 export type LivePhase = 'connecting' | 'thinking' | 'writing' | 'done'
 
@@ -31,46 +34,6 @@ export const emptyLive = (): LiveState => ({ phase: 'connecting', thoughts: [], 
 // ---------------------------------------------------------------------------
 // Yarım JSON
 // ---------------------------------------------------------------------------
-
-/** Yarım kalmış JSON'u kapatıp çözer: açık dizgiyi, diziyi ve nesneleri tamamlar. Çözülemezse null. */
-export function parsePartialJson(src: string): unknown {
-  let s = src.trim()
-  if (!s) return null
-  const stack: string[] = []
-  let inStr = false
-  let esc = false
-  let lastSafe = 0 // son "güvenli" kesme noktası (değer bitimi)
-  for (let i = 0; i < s.length; i++) {
-    const c = s[i]
-    if (inStr) {
-      if (esc) esc = false
-      else if (c === '\\') esc = true
-      else if (c === '"') inStr = false
-      continue
-    }
-    if (c === '"') inStr = true
-    else if (c === '{' || c === '[') stack.push(c === '{' ? '}' : ']')
-    else if (c === '}' || c === ']') {
-      stack.pop()
-      lastSafe = i + 1
-    } else if (c === ',') lastSafe = i
-  }
-  if (inStr) {
-    // Yarım kaçış dizisini at (\ ya da \u12)
-    s = s.replace(/\\u[0-9a-fA-F]{0,3}$/, '').replace(/\\$/, '')
-    s += '"'
-  }
-  const close = (t: string) => t + stack.slice().reverse().join('')
-  const attempts = [close(s), close(s.replace(/,\s*$/, '')), close(s.replace(/,\s*"[^"]*"?\s*:?\s*$/, '')), close(s.slice(0, lastSafe).replace(/,\s*$/, ''))]
-  for (const a of attempts) {
-    try {
-      return JSON.parse(a)
-    } catch {
-      /* sonraki deneme */
-    }
-  }
-  return null
-}
 
 /** Akan metinden önizleme durumunu çıkarır */
 export function liveFromText(text: string, prev: LiveState): LiveState {
