@@ -3,24 +3,26 @@
  *
  * OpenAI anahtarı tarayıcıya hiç gitmez; bu fonksiyonun gizli ortam değişkenindedir.
  * Uzun üretimler (tam bir oyun) dakikalar sürebildiği için "background" modu kullanılır:
- *   start  → işi başlatır; stream: true ise model yazdıkça olayları canlı iletir (SSE)
+ *   start  → işi başlatır; stream: true ise model yazdıkça olayları canlı iletir (SSE).
+ *            mode: 'plan' | 'exam' ile belge modları (ders planı + çalışma kâğıdı, LGS denemesi; bkz. docs.ts)
  *   stream → kopan canlı akışı kaldığı yerden sürdürür
  *   poll   → durumu sorar; bitince JSON sonucu döndürür
  *   cancel → işi durdurur
  *   status → bağlantı / ayar kontrolü (Ayarlar sayfası)
  *   deploy → Vercel'de siteyi yeniden derletir (SEO sayfaları yeni içerikle üretilsin)
  *
- * Tek dosyadır: Supabase panelinde Edge Functions → Deploy a new function → Via Editor ile
- * adı "studio" olarak yapıştırılabilir (ayarlarda "Verify JWT" kapalı olmalı; yetkiyi fonksiyon kendisi denetler).
+ * Yükleme: supabase functions deploy studio --no-verify-jwt (index.ts + docs.ts; "Verify JWT" kapalı olmalı,
+ * yetkiyi fonksiyon kendisi denetler).
  *
  * Gizli değişkenler (Edge Functions → Secrets ya da supabase secrets set …):
  *   OPENAI_API_KEY       panelden (Ayarlar → OpenAI anahtarı) girilmediyse gerekli
- *   OPENAI_MODEL         isteğe bağlı (varsayılan gpt-5); panel Ayarlar'dan da değiştirilebilir
+ *   OPENAI_MODEL         isteğe bağlı (varsayılan gpt-5.1); panel Ayarlar'dan da değiştirilebilir
  *   VERCEL_DEPLOY_HOOK   isteğe bağlı
  *   STUDIO_STREAM_SECONDS isteğe bağlı (varsayılan 130): canlı akışın kaç saniyede bir yenileneceği;
  *                        ücretli planda (400 sn sınır) ör. 380 yapılabilir
  */
 import { createClient } from 'jsr:@supabase/supabase-js@2'
+import { DOC_MODES, buildDocInput, type DocStartBody } from './docs.ts'
 
 // ---------------------------------------------------------------------------
 // Asistanın sistem yönergesi ve çıktı şeması
@@ -62,8 +64,8 @@ Metinlerde gösterim: [[3/4]] kesir, [[1 2/3]] tam sayılı kesir, x^{2} üs, �
 
 # Düzenleme
 - "MEVCUT ÇALIŞMA" verildiyse öğretmenin istemediği hiçbir şeyi bozma; davranışı, metinleri ve tasarımı koru.
-- Küçük/yerel değişikliklerde "edits" kullan: her biri mevcut HTML'den BİREBİR kopyalanmış, belgede tek kez geçen bir "find" parçası ve yerine gelecek "replace". Bu durumda "html" = null.
-- Büyük değişikliklerde veya ilk üretimde tüm belgeyi "html" alanında ver ("edits" = null).
+- Mevcut bir çalışmada değişiklik belgenin yarısından azını etkiliyorsa (birkaç yerde düzeltme, yeni bir bölüm/özellik eklemek dahil) "edits" kullan: her biri mevcut HTML'den BİREBİR kopyalanmış (girintisiyle), belgede tek kez geçen, kısa ama ayırt edici bir "find" parçası ve yerine gelecek "replace". Bu durumda "html" = null.
+- Belgenin büyük kısmı değişiyorsa veya ilk üretimse tüm belgeyi "html" alanında ver ("edits" = null).
 - Öğretmen sadece soru sorduysa ya da belirsiz bir istek varsa: html = null, edits = null, quiz = null; "reply" içinde kısa cevap ver veya en fazla 2 netleştirici soru sor. Yine de makul bir varsayımla hemen üretmek çoğu zaman daha iyidir.
 - Öğretmen bir hata mesajı iletirse nedenini bul ve düzelt.
 
@@ -71,7 +73,8 @@ Metinlerde gösterim: [[3/4]] kesir, [[1 2/3]] tam sayılı kesir, x^{2} üs, �
 Yalnızca şemaya uyan JSON döndür.
 - reply: öğretmene Türkçe, 2–4 cümle: ne yaptın, nasıl denenir, bir geliştirme önerisi.
 - kind: üretilen içeriğin türü.
-- meta: başlık (kısa, çekici), slug (küçük harf, Türkçe karaktersiz, tireli; ör. "kesir-pizzacisi"), tek cümlelik açıklama, emoji, renk (hex), uygun sınıflar, nasıl oynanır/kullanılır adımları (3–4), Başlarken metni, Düşün ve Paylaş sorusu, öğretmen için büyük fikir, kategori, biliniyorsa öğrenme çıktısı kodları (MAT.sınıf.tema.sıra), her sınıfta ne çalışıldığı. Mevcut meta verildiyse öğretmen istemedikçe başlık ve slug'ı değiştirme.`
+- meta: başlık (kısa, çekici), slug (küçük harf, Türkçe karaktersiz, tireli; ör. "kesir-pizzacisi"), tek cümlelik açıklama, emoji, renk (hex), uygun sınıflar, nasıl oynanır/kullanılır adımları (3–4), Başlarken metni, Düşün ve Paylaş sorusu, öğretmen için büyük fikir, kategori, biliniyorsa öğrenme çıktısı kodları (MAT.sınıf.tema.sıra), her sınıfta ne çalışıldığı.
+  İlk üretimde meta zorunludur. MEVCUT ÇALIŞMA varken içerik değişikliği meta'daki bilgileri (adımlar, açıklama, sınıflar…) etkilemiyorsa meta = null döndür; etkiliyorsa meta'nın tamamını güncel hâliyle ver. Öğretmen istemedikçe başlık ve slug'ı değiştirme.`
 
 const nullable = <T extends Record<string, unknown>>(schema: T) => ({ anyOf: [schema, { type: 'null' }] })
 
@@ -82,7 +85,8 @@ const OUTPUT_SCHEMA = {
   properties: {
     reply: { type: 'string' },
     kind: { type: 'string', enum: ['game', 'interaction', 'manipulative', 'test'] },
-    meta: {
+    // Değişmediyse null: her düzeltmede tüm meta'yı yeniden yazdırmak çıktı tokenı harcar
+    meta: nullable({
       type: 'object',
       additionalProperties: false,
       required: ['title', 'slug', 'description', 'emoji', 'color', 'grades', 'howTo', 'launch', 'reflect', 'bigIdea', 'category', 'outcomes', 'skills'],
@@ -109,7 +113,7 @@ const OUTPUT_SCHEMA = {
           },
         },
       },
-    },
+    }),
     html: { type: ['string', 'null'] },
     edits: nullable({
       type: 'array',
@@ -185,6 +189,8 @@ interface StartBody {
   history?: Turn[]
   current?: { meta?: unknown; html?: string | null; quiz?: unknown } | null
   images?: string[]
+  /** Stüdyo oturumu: OpenAI önbellek yönlendirmesi (prompt_cache_key) için */
+  session?: string | null
 }
 
 /** Sunucu yetkili istemci (gizli tablolar, kullanıcı oluşturma) */
@@ -332,17 +338,13 @@ function outputText(resp: Record<string, unknown>): { text: string; refusal?: st
   return { text, refusal }
 }
 
+/**
+ * Girdi sırası önbellek dostudur: önce değişmeyen bağlam ve mevcut çalışma, sonra konuşma ve yeni istek.
+ * Aynı sürüm üzerindeki ardışık isteklerde (soru, hata düzeltme, yeniden deneme) bu başlangıç kısmı
+ * OpenAI önbelleğinden %90 daha ucuza okunur. İçerik aynıdır, yalnızca sırası değişti.
+ */
 function buildInput(b: StartBody) {
   const input: Record<string, unknown>[] = []
-  // Önceki konuşma: yalnızca metinler (HTML her seferinde güncel hâliyle ayrıca verilir)
-  for (const t of (b.history ?? []).slice(-14)) {
-    if (!t.text?.trim()) continue
-    input.push(
-      t.role === 'user'
-        ? { role: 'user', content: [{ type: 'input_text', text: t.text.slice(0, 4000) }] }
-        : { role: 'assistant', content: [{ type: 'output_text', text: t.text.slice(0, 2000) }] },
-    )
-  }
   const parts: string[] = []
   parts.push(`İSTENEN TÜR: ${KIND_LABEL[b.kind] ?? b.kind} (${b.kind})`)
   if (b.grade) parts.push(`HEDEF SINIF: ${b.grade}. sınıf`)
@@ -356,13 +358,35 @@ function buildInput(b: StartBody) {
   } else {
     parts.push('Henüz bir çalışma yok: sıfırdan üret.')
   }
-  parts.push(`ÖĞRETMENİN İSTEĞİ:\n${b.prompt}`)
-  const content: Record<string, unknown>[] = [{ type: 'input_text', text: parts.join('\n\n') }]
+  input.push({ role: 'user', content: [{ type: 'input_text', text: parts.join('\n\n') }] })
+  // Önceki konuşma: yalnızca metinler (HTML yukarıda güncel hâliyle verildi)
+  for (const t of (b.history ?? []).slice(-14)) {
+    if (!t.text?.trim()) continue
+    input.push(
+      t.role === 'user'
+        ? { role: 'user', content: [{ type: 'input_text', text: t.text.slice(0, 4000) }] }
+        : { role: 'assistant', content: [{ type: 'output_text', text: t.text.slice(0, 2000) }] },
+    )
+  }
+  const content: Record<string, unknown>[] = [{ type: 'input_text', text: `ÖĞRETMENİN İSTEĞİ:\n${b.prompt}` }]
   for (const img of (b.images ?? []).slice(0, 4)) {
     if (typeof img === 'string' && img.startsWith('data:image/')) content.push({ type: 'input_image', image_url: img, detail: 'auto' })
   }
   input.push({ role: 'user', content })
   return input
+}
+
+/** Supabase Edge Function loglarında görünür (Dashboard → Edge Functions → studio → Logs) */
+const log = (event: string, data: Record<string, unknown> = {}) => console.log(JSON.stringify({ event, ...data }))
+const logError = (event: string, data: Record<string, unknown> = {}) => console.error(JSON.stringify({ event, ...data }))
+
+/** Bu ayın (İstanbul saatiyle) tahmini AI harcaması, dolar */
+async function monthSpend(): Promise<number> {
+  const now = new Date(Date.now() + 3 * 3600_000)
+  const from = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), 1) - 3 * 3600_000).toISOString()
+  const { data, error } = await serviceClient().from('studio_usage').select('cost_usd').gte('created_at', from).limit(100000)
+  if (error) return 0
+  return (data ?? []).reduce((t, r) => t + Number(r.cost_usd ?? 0), 0)
 }
 
 Deno.serve(async (req) => {
@@ -386,8 +410,8 @@ Deno.serve(async (req) => {
   keyCache = undefined
   try {
     const { data: settingRow } = await sb.from('cms_settings').select('value').eq('key', 'studio').maybeSingle()
-    const settings = (settingRow?.value ?? {}) as { model?: string; effort?: string; instructions?: string }
-    const model = settings.model?.trim() || Deno.env.get('OPENAI_MODEL') || 'gpt-5'
+    const settings = (settingRow?.value ?? {}) as { model?: string; effort?: string; instructions?: string; monthlyBudgetUsd?: number }
+    const model = settings.model?.trim() || Deno.env.get('OPENAI_MODEL') || 'gpt-5.1'
 
     switch (body.action) {
       case 'status': {
@@ -403,38 +427,83 @@ Deno.serve(async (req) => {
       }
 
       case 'start': {
-        const b = body as unknown as StartBody
-        if (!b.prompt?.trim()) return json({ error: 'İstek boş' }, 400)
-        const instructions = settings.instructions?.trim() ? `${SYSTEM_PROMPT}\n\n# Öğretmenin kalıcı yönergeleri\n${settings.instructions.trim()}` : SYSTEM_PROMPT
-        // Otomatik (ayar boş ya da "auto"): sıfırdan üretim özenli ister; var olan çalışmada düzeltme
-        // ise küçük bir değişikliktir ve düşük düzey hem çok daha hızlı hem yeterlidir.
-        const effort = ['minimal', 'low', 'medium', 'high'].includes(settings.effort ?? '') ? settings.effort : b.current?.html || b.current?.quiz ? 'low' : 'medium'
+        const mode = body.mode === 'plan' || body.mode === 'exam' ? body.mode : 'studio'
+        if (!String(body.prompt ?? '').trim()) return json({ error: 'İstek boş' }, 400)
+
+        // Aylık bütçe (Ayarlar → Stüdyo): dolduysa yeni üretim başlatma
+        const budget = Number(settings.monthlyBudgetUsd) || 0
+        if (budget > 0) {
+          const spent = await monthSpend()
+          if (spent >= budget) {
+            log('budget_block', { spent, budget })
+            return json({ error: `Bu ayın AI bütçesi doldu (${spent.toFixed(2)} $ / ${budget} $). Ayarlar → Stüdyo bölümünden artırabilirsiniz.` }, 402)
+          }
+        }
+
+        const extra = settings.instructions?.trim() ? `\n\n# Öğretmenin kalıcı yönergeleri\n${settings.instructions.trim()}` : ''
         // Düşünme (reasoning) yalnızca gpt-5 / o-serisi modellerde var; diğerlerinde parametre hata verir
         const reasoning = /^(gpt-5|o\d)/i.test(model)
+        let instructions: string
+        let input: Record<string, unknown>[]
+        let schema: Record<string, unknown>
+        let schemaName: string
+        let effort: string | undefined
+        let cacheKey: string | undefined
+        if (mode === 'studio') {
+          const b = body as unknown as StartBody
+          instructions = SYSTEM_PROMPT + extra
+          input = buildInput(b)
+          schema = OUTPUT_SCHEMA as unknown as Record<string, unknown>
+          schemaName = 'studio_output'
+          // Otomatik (ayar boş ya da "auto"): sıfırdan üretim özenli ister; var olan çalışmada düzeltme
+          // ise küçük bir değişikliktir ve düşük düzey hem çok daha hızlı hem yeterlidir.
+          effort = ['minimal', 'low', 'medium', 'high'].includes(settings.effort ?? '') ? settings.effort : b.current?.html || b.current?.quiz ? 'low' : 'medium'
+          cacheKey = b.session ? `studio:${b.session}` : undefined
+        } else {
+          const b = body as unknown as DocStartBody
+          const m = DOC_MODES[mode]
+          instructions = m.instructions + extra
+          input = buildDocInput(b)
+          schema = m.schema
+          schemaName = m.name
+          // Plan ve deneme ölçme-değerlendirme doğruluğu ister: otomatikte her zaman dengeli
+          effort = ['minimal', 'low', 'medium', 'high'].includes(settings.effort ?? '') ? settings.effort : 'medium'
+          cacheKey = typeof body.doc === 'string' ? `${mode}:${body.doc}` : undefined
+        }
         const payload = (summary: boolean) => ({
           model,
           instructions,
-          input: buildInput(b),
+          input,
           background: true,
           store: true,
+          ...(cacheKey ? { prompt_cache_key: cacheKey } : {}),
           ...(reasoning ? { reasoning: { effort, ...(summary ? { summary: 'auto' } : {}) } } : {}),
           max_output_tokens: reasoning ? 100000 : 32000,
-          text: { format: { type: 'json_schema', name: 'studio_output', strict: true, schema: OUTPUT_SCHEMA } },
+          text: { format: { type: 'json_schema', name: schemaName, strict: true, schema } },
         })
+        log('start', { mode, model, effort, stream: !!body.stream, kind: body.kind ?? null, cacheKey: cacheKey ?? null })
         if (body.stream) {
           // Canlı akış: model yazdıkça panel önizlemesi oluşur. Düşünme özetleri (summary) her hesapta
           // açık olmayabilir; reddedilirse onsuz yeniden dene.
           let up = await openaiFetch('/responses', { method: 'POST', body: JSON.stringify({ ...payload(reasoning), stream: true }) })
           if (!up.ok && reasoning) {
             const msg = await errorMessage(up)
-            if (!/summar|verif/i.test(msg)) return json({ error: msg }, 502)
+            if (!/summar|verif/i.test(msg)) {
+              logError('start_failed', { mode, model, msg })
+              return json({ error: msg }, 502)
+            }
             up = await openaiFetch('/responses', { method: 'POST', body: JSON.stringify({ ...payload(false), stream: true }) })
           }
-          if (!up.ok) return json({ error: await errorMessage(up) }, 502)
+          if (!up.ok) {
+            const msg = await errorMessage(up)
+            logError('start_failed', { mode, model, msg })
+            return json({ error: msg }, 502)
+          }
           return sse(up.body, started)
         }
         const resp = await openai('/responses', { method: 'POST', body: JSON.stringify(payload(false)) })
-        return json({ id: resp.id, status: resp.status, model })
+        log('started', { mode, id: resp.id })
+        return json({ id: resp.id, status: resp.status, model, effort })
       }
 
       case 'poll': {
@@ -442,22 +511,29 @@ Deno.serve(async (req) => {
         if (!/^resp_[\w-]+$/.test(id)) return json({ error: 'Geçersiz iş kimliği' }, 400)
         const resp = await openai(`/responses/${id}`)
         const status = String(resp.status)
+        const info = { usage: resp.usage ?? null, model: resp.model ?? null, effort: (resp.reasoning as { effort?: string } | null)?.effort ?? null }
         if (status === 'completed') {
           const { text, refusal } = outputText(resp)
-          if (refusal) return json({ status: 'failed', error: `Model isteği reddetti: ${refusal}` })
+          if (refusal) {
+            logError('refusal', { id, refusal })
+            return json({ status: 'failed', error: `Model isteği reddetti: ${refusal}`, ...info })
+          }
           try {
-            return json({ status, result: JSON.parse(text), usage: resp.usage })
+            return json({ status, result: JSON.parse(text), ...info })
           } catch {
-            return json({ status: 'failed', error: 'Modelin cevabı okunamadı (JSON bozuk). Tekrar deneyin.' })
+            logError('bad_json', { id })
+            return json({ status: 'failed', error: 'Modelin cevabı okunamadı (JSON bozuk). Tekrar deneyin.', ...info })
           }
         }
         if (status === 'incomplete') {
           const reason = (resp.incomplete_details as { reason?: string } | null)?.reason
-          return json({ status: 'failed', error: reason === 'max_output_tokens' ? 'Çıktı çok uzun olduğu için yarıda kesildi. İsteği daha küçük parçalara bölün.' : `Üretim tamamlanamadı (${reason ?? 'bilinmeyen neden'}).` })
+          logError('incomplete', { id, reason })
+          return json({ status: 'failed', ...info, error: reason === 'max_output_tokens' ? 'Çıktı çok uzun olduğu için yarıda kesildi. İsteği daha küçük parçalara bölün.' : `Üretim tamamlanamadı (${reason ?? 'bilinmeyen neden'}).` })
         }
         if (status === 'failed' || status === 'cancelled') {
           const err = (resp.error as { message?: string } | null)?.message
-          return json({ status: 'failed', error: status === 'cancelled' ? 'İptal edildi' : err ?? 'Üretim başarısız oldu' })
+          if (status === 'failed') logError('job_failed', { id, err })
+          return json({ status: 'failed', ...info, error: status === 'cancelled' ? 'İptal edildi' : err ?? 'Üretim başarısız oldu' })
         }
         return json({ status })
       }
@@ -468,7 +544,11 @@ Deno.serve(async (req) => {
         if (!/^resp_[\w-]+$/.test(id)) return json({ error: 'Geçersiz iş kimliği' }, 400)
         const after = Math.max(0, Number(body.after) || 0)
         const up = await openaiFetch(`/responses/${id}?stream=true&starting_after=${after}`)
-        if (!up.ok) return json({ error: await errorMessage(up) }, 502)
+        if (!up.ok) {
+          const msg = await errorMessage(up)
+          logError('resume_failed', { id, after, msg })
+          return json({ error: msg }, 502)
+        }
         return sse(up.body, started)
       }
 
@@ -535,7 +615,7 @@ Deno.serve(async (req) => {
           }
         } else {
           const m = created.error?.message ?? 'Hesap oluşturulamadı'
-          return json({ error: /password/i.test(m) ? 'Şifre en az 6 karakter olmalı.' : m }, 400)
+          return json({ error: /password/i.test(m) ? 'Şifre en az 8 karakter olmalı.' : m }, 400)
         }
         if (!userId) return json({ error: 'Kullanıcı bulunamadı.' }, 404)
         const { error: insErr } = await admin.from('cms_admins').upsert({ user_id: userId, email, role })
@@ -554,6 +634,7 @@ Deno.serve(async (req) => {
         return json({ error: 'Bilinmeyen işlem' }, 400)
     }
   } catch (e) {
+    logError('unhandled', { action: body.action ?? null, msg: (e as Error).message })
     return json({ error: (e as Error).message }, 500)
   }
 })

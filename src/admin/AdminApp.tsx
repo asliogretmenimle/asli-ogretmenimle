@@ -6,12 +6,13 @@ import { Suspense, lazy, useEffect, useRef, useState, type FormEvent, type React
 import { Link, NavLink, Route, Routes, matchPath, useLocation } from 'react-router-dom'
 import type { Session } from '@supabase/supabase-js'
 import {
-  BarChart3, BookOpen, ExternalLink, FileText, Inbox, Gamepad2, GraduationCap, History, KeyRound, LayoutDashboard, Link2, LogOut, Menu, Puzzle, Search, Settings, ShieldCheck, Sparkles, X,
+  BarChart3, BookOpen, ClipboardList, ExternalLink, FileCheck2, FileText, Inbox, Gamepad2, GraduationCap, History, KeyRound, LayoutDashboard, Link2, LogOut, Menu, Puzzle, Search, Settings, ShieldCheck, Sparkles, X,
 } from 'lucide-react'
 import { ADMIN_PATH, cmsEnabled, SUPABASE_URL } from '../cms/config'
 import { gradeInfo, grades } from '../data/curriculum'
 import { sb } from './supabase'
 import { loadEntries } from './api'
+import { setNoTrack } from '../cms/analytics'
 import { Button, Callout, Field, TextInput, UiProvider, cx } from './ui'
 import { Dashboard } from './pages/Dashboard'
 import { GradeView } from './pages/GradeView'
@@ -27,6 +28,8 @@ import { RequestsPage } from './pages/Requests'
 
 const StudioHome = lazy(() => import('./studio/StudioHome').then((m) => ({ default: m.StudioHome })))
 const StudioWorkspace = lazy(() => import('./studio/StudioWorkspace').then((m) => ({ default: m.StudioWorkspace })))
+const DocsHome = lazy(() => import('./docs/DocsHome').then((m) => ({ default: m.DocsHome })))
+const DocWorkspace = lazy(() => import('./docs/DocWorkspace').then((m) => ({ default: m.DocWorkspace })))
 const ActivityEditorPage = lazy(() => import('./editors/ActivityEditor').then((m) => ({ default: m.ActivityEditorPage })))
 
 const ADMIN = ADMIN_PATH
@@ -59,6 +62,20 @@ export default function AdminApp() {
   )
 }
 
+/**
+ * Yönetici girişi yapılan tarayıcı sitenin ziyaret istatistiklerine katılmaz (profesyonel analitikteki
+ * "dahili trafiği hariç tut" gibi). Yalnızca ilk girişte açılır; Analiz sayfasındaki ayarla geri alınabilir.
+ */
+function excludeAdminBrowser() {
+  try {
+    if (localStorage.getItem('ao-no-track-auto')) return
+    localStorage.setItem('ao-no-track-auto', '1')
+    setNoTrack(true)
+  } catch {
+    /* depolama kapalı */
+  }
+}
+
 type AuthState = { phase: 'loading' } | { phase: 'out' } | { phase: 'recovery' } | { phase: 'checking'; session: Session } | { phase: 'denied'; session: Session; canClaim: boolean } | { phase: 'in'; session: Session }
 
 function Gate() {
@@ -72,6 +89,7 @@ function Gate() {
       setState({ phase: 'checking', session })
       const { data: ok } = await sb.rpc('is_cms_admin')
       if (ok) {
+        excludeAdminBrowser()
         setState({ phase: 'in', session })
         loadEntries(true).catch(() => {})
         return
@@ -149,7 +167,7 @@ function LoginScreen() {
       }
     } catch (x) {
       const m = (x as Error).message
-      setMsg({ tone: 'red', text: /Invalid login/i.test(m) ? 'E-posta ya da şifre hatalı.' : /Email not confirmed/i.test(m) ? 'E-posta adresi henüz doğrulanmadı.' : /least 6/i.test(m) ? 'Şifre en az 6 karakter olmalı.' : m })
+      setMsg({ tone: 'red', text: /Invalid login/i.test(m) ? 'E-posta ya da şifre hatalı.' : /Email not confirmed/i.test(m) ? 'E-posta adresi henüz doğrulanmadı.' : /least [0-9]+/i.test(m) ? 'Şifre en az 8 karakter olmalı.' : m })
     } finally {
       setBusy(false)
     }
@@ -189,7 +207,7 @@ function NewPasswordScreen({ onDone }: { onDone: () => void }) {
   const [err, setErr] = useState<string | null>(null)
   const submit = async (e: FormEvent) => {
     e.preventDefault()
-    if (pw.length < 6) return setErr('Şifre en az 6 karakter olmalı.')
+    if (pw.length < 8) return setErr('Şifre en az 8 karakter olmalı.')
     if (pw !== pw2) return setErr('Şifreler aynı değil.')
     setBusy(true)
     const { error } = await sb.auth.updateUser({ password: pw })
@@ -286,6 +304,8 @@ const NAV: { title?: string; items: NavItem[] }[] = [
     items: [
       { to: ADMIN, label: 'Genel bakış', icon: <LayoutDashboard size={18} />, end: true },
       { to: `${ADMIN}/studyo`, label: 'Stüdyo', icon: <Sparkles size={18} /> },
+      { to: `${ADMIN}/ders-plani`, label: 'Ders planı (AI)', icon: <ClipboardList size={18} /> },
+      { to: `${ADMIN}/lgs`, label: 'LGS denemesi (AI)', icon: <FileCheck2 size={18} /> },
       { to: `${ADMIN}/basvurular`, label: 'Ders başvuruları', icon: <Inbox size={18} /> },
       { to: `${ADMIN}/analiz`, label: 'Analiz', icon: <BarChart3 size={18} /> },
     ],
@@ -458,6 +478,10 @@ function Shell({ email }: { email: string }) {
               <Route index element={<Dashboard />} />
               <Route path="studyo" element={<StudioHome />} />
               <Route path="studyo/:id" element={<StudioWorkspace />} />
+              <Route path="ders-plani" element={<DocsHome kind="plan" />} />
+              <Route path="ders-plani/:id" element={<DocWorkspace key="plan" kind="plan" />} />
+              <Route path="lgs" element={<DocsHome kind="exam" />} />
+              <Route path="lgs/:id" element={<DocWorkspace key="exam" kind="exam" />} />
               <Route path="sinif/:grade" element={<GradeView />} />
               <Route path="oyunlar" element={<Library kind="game" />} />
               <Route path="etkilesimler" element={<Library kind="interaction" />} />

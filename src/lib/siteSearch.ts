@@ -1,7 +1,7 @@
 import { useMemo } from 'react'
 import { gradeInfo, grades, outcomeByCode, themes } from '../data/curriculum'
 import { activityGrade, activityTheme, useAllActivities } from '../data/activityStore'
-import { guides } from '../data/guides'
+import { guideIndex } from '../data/guideIndex'
 import { gameMeta } from '../games/meta'
 import { interactionMeta } from '../interactions/meta'
 import { toolMeta } from '../manipulatives/meta'
@@ -60,8 +60,8 @@ export function useSiteSearch(q: string, limit = 6): { groups: SearchGroup[]; lo
     const interHits = interactionMeta
       .filter((m) => m.ready && match(`${m.name} ${m.description} ${Object.values(m.skills ?? {}).join(' ')} etkileşim keşif`))
       .map((m) => ({ key: m.id, to: `/etkilesim/${m.id}`, title: m.name, sub: `Etkileşim · ${range(m.grades)}. sınıf`, emoji: m.emoji }))
-    const guideHits = guides
-      .filter((g) => match(`${g.title} ${g.intro} konu anlatımı`))
+    const guideHits = guideIndex
+      .filter((g) => match(`${g.title} ${g.summary} konu anlatımı`))
       .map((g) => ({ key: g.slug, to: `${GUIDES_PATH}/${g.slug}`, title: g.title, sub: `Konu anlatımı · ${range(g.grades)}. sınıf`, emoji: '📖' }))
     const actHits = (all ?? [])
       .filter((a) => {

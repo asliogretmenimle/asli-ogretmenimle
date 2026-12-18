@@ -3,10 +3,31 @@ name: Vercel deploy
 on:
   push:
     branches: [master]
+  pull_request:
   workflow_dispatch:
 
 jobs:
+  # Yayından önce: tip denetimi, içerik doğrulama, birim testleri, rehber dizininin güncelliği
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 11
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm exec tsx scripts/gen-guide-index.ts --check
+      - run: pnpm typecheck
+      - run: pnpm validate
+      - run: pnpm test
+
   deploy:
+    needs: check
+    if: github.event_name != 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - name: Trigger Vercel deploy hook

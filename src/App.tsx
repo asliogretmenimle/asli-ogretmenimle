@@ -42,6 +42,8 @@ const TimesTable = lazy(load.times)
 const Board = lazy(() => import('./polypad/Polypad'))
 // Yönetim paneli: ayrı parça, site ziyaretçileri indirmez
 const Admin = lazy(() => import('./admin/AdminApp'))
+// Öğretmenin paylaştığı LGS denemesi (bağlantıyla açılır, önceden indirilmez)
+const LgsExam = lazy(() => import('./pages/LgsExam'))
 
 /** Sayfa açıldıktan sonra, tarayıcı boştayken diğer sayfaların kodunu indir: menü geçişleri beklemeden açılır */
 function usePrefetchPages() {
@@ -95,6 +97,7 @@ export default function App() {
           <Route path="etkilesimler" element={<InteractionsIndex />} />
           <Route path="etkilesim/:id" element={<InteractionPage />} />
           <Route path="rapor" element={<ReportView />} />
+          <Route path="lgs-deneme/:slug" element={<LgsExam />} />
           <Route path="*" element={<NotFound />} />
         </Route>
       </Routes>

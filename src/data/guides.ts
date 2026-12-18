@@ -1,5 +1,6 @@
 import type { Grade, ManipulativeTool } from './types'
 import type { GameId } from '../games/meta'
+import { attachGuides } from '../cms/overlay'
 import { guidesIlkokul } from './guidesIlkokul'
 import { guidesOrtaokul1 } from './guidesOrtaokul1'
 import { guidesOrtaokul2 } from './guidesOrtaokul2'
@@ -890,10 +891,12 @@ export const guideBands = [
   { title: '7. ve 8. sınıf (LGS) konu anlatımları', guides: () => guides.filter((g) => minGrade(g) >= 7) },
 ]
 
-/** Rehber metinlerinin son gözden geçirilme tarihi (yapılandırılmış veride dateModified) */
-export const guidesUpdated = '2026-11-09'
+export { guidesUpdated } from './guideIndex'
 
 export const guideBySlug = Object.fromEntries(guides.map((g) => [g.slug, g])) as Record<string, Guide>
+
+// Paneldeki değişiklikler tam metinlere de uygulansın; SEO (SSS) tam metne erişebilsin
+attachGuides(guides, guideBySlug)
 
 /** Bir öğrenme çıktısına bağlı rehberler */
 export const guidesForOutcome = (code: string) => guides.filter((g) => g.outcomes.includes(code))

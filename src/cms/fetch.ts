@@ -15,9 +15,41 @@ async function get<T>(path: string, timeoutMs: number): Promise<T> {
   }
 }
 
-/** Yayındaki tüm kayıtlar (HTML hariç). Supabase bağlı değilse boş liste. */
-export async function fetchPublishedEntries(timeoutMs = 6000): Promise<CmsEntry[]> {
+/** Yayındaki sitede CDN önbellekli uç nokta kullanılabilir mi? (yerel geliştirmede ve derlemede yok) */
+const useEdgeCache = () => {
+  try {
+    return typeof window !== 'undefined' && !/^(localhost|127\.0\.0\.1|\[::1\])$/.test(location.hostname)
+  } catch {
+    return false
+  }
+}
+
+async function fromEdgeCache(timeoutMs: number): Promise<CmsEntry[] | null> {
+  const ctrl = new AbortController()
+  const t = setTimeout(() => ctrl.abort(), timeoutMs)
+  try {
+    const r = await fetch('/api/cms', { signal: ctrl.signal })
+    if (!r.ok || !(r.headers.get('content-type') ?? '').includes('json')) return null
+    const data = (await r.json()) as unknown
+    return Array.isArray(data) ? (data as CmsEntry[]) : null
+  } catch {
+    return null
+  } finally {
+    clearTimeout(t)
+  }
+}
+
+/**
+ * Yayındaki tüm kayıtlar (HTML hariç). Supabase bağlı değilse boş liste.
+ * Ziyaretçiler önce CDN önbellekli /api/cms'e gider (Supabase'e her ziyarette istek atılmaz);
+ * `fresh` (panel, önizleme) ya da uç nokta yoksa Supabase'den doğrudan okunur.
+ */
+export async function fetchPublishedEntries(timeoutMs = 6000, fresh = false): Promise<CmsEntry[]> {
   if (!cmsEnabled) return []
+  if (!fresh && useEdgeCache()) {
+    const cached = await fromEdgeCache(Math.min(timeoutMs, 4000))
+    if (cached) return cached
+  }
   return get<CmsEntry[]>(`cms_entries?select=${PUBLIC_COLUMNS}&status=eq.published&order=updated_at.asc&limit=5000`, timeoutMs)
 }
 

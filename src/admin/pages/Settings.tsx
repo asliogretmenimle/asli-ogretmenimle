@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react'
 import { CloudUpload, Eye, EyeOff, KeyRound, Plus, Trash2, UserPlus, Zap } from 'lucide-react'
 import { loadSetting, saveSetting, studioCall, triggerDeploy, type StudioSettings } from '../api'
 import { sb } from '../supabase'
+import { monthUsage, type UsageSummary } from '../studio/usage'
 import { Badge, Button, Callout, Card, Field, PageHead, Segmented, Select, TextArea, TextInput, Toggle, useConfirm, useToast } from '../ui'
 
 interface AdminRow {
@@ -11,7 +12,8 @@ interface AdminRow {
   created_at: string
 }
 
-const MODELS = ['gpt-5', 'gpt-5-mini', 'gpt-5.1', 'gpt-4.1']
+// gpt-5 OpenAI'de kullanımdan kaldırıldı (model_not_found)
+const MODELS = ['gpt-5.1', 'gpt-5.2', 'gpt-5.4', 'gpt-5.4-mini', 'gpt-5.5', 'gpt-4.1']
 
 export function SettingsPage({ email }: { email: string }) {
   return (
@@ -19,10 +21,54 @@ export function SettingsPage({ email }: { email: string }) {
       <PageHead title="Ayarlar" desc="Stüdyo asistanı, yöneticiler ve yayın ayarları." />
       <OpenAiKeyCard />
       <StudioCard />
+      <UsageCard />
       <PublishCard />
       <PasswordCard />
       <AdminsCard email={email} />
     </div>
+  )
+}
+
+function UsageCard() {
+  const [u, setU] = useState<UsageSummary | null>(null)
+  const [err, setErr] = useState<string | null>(null)
+  useEffect(() => {
+    monthUsage().then(setU, (e) => setErr((e as Error).message))
+  }, [])
+  const n = (x: number) => x.toLocaleString('tr-TR')
+  const usd = (x: number) => `${x.toLocaleString('tr-TR', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} $`
+  const MODE: Record<string, string> = { studio: 'Stüdyo', plan: 'Ders planı', exam: 'LGS denemesi' }
+  return (
+    <Card title="Bu ayki AI kullanımı" desc="OpenAI fiyatlarına göre tahmini; kesin tutar OpenAI faturasındadır.">
+      {err ? (
+        <Callout tone="amber">Kullanım okunamadı: {err}</Callout>
+      ) : !u ? (
+        <div className="h-20 animate-pulse rounded-xl bg-paper" />
+      ) : (
+        <div className="space-y-3">
+          <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+            {[
+              ['Tahmini harcama', usd(u.cost)],
+              ['Üretim', n(u.runs)],
+              ['Girdi tokenı', `${n(u.input)} (${u.input ? Math.round((u.cached / u.input) * 100) : 0}% önbellekten)`],
+              ['Çıktı tokenı', `${n(u.output)} (${n(u.reasoning)} düşünme)`],
+            ].map(([k, v]) => (
+              <div key={k} className="rounded-xl bg-paper p-3">
+                <p className="text-xs font-bold text-ink-soft">{k}</p>
+                <p className="mt-0.5 text-sm font-black text-ink">{v}</p>
+              </div>
+            ))}
+          </div>
+          {Object.keys(u.byMode).length > 0 && (
+            <p className="text-xs font-bold text-ink-soft">
+              {Object.entries(u.byMode)
+                .map(([m, x]) => `${MODE[m] ?? m}: ${n(x.runs)} üretim, ${usd(x.cost)}`)
+                .join(' · ')}
+            </p>
+          )}
+        </div>
+      )}
+    </Card>
   )
 }
 
@@ -41,7 +87,7 @@ function StudioCard() {
     setBusy(true)
     try {
       const cur = (await loadSetting<StudioSettings>('studio')) ?? {}
-      await saveSetting('studio', { ...cur, model: s?.model, effort: s?.effort, instructions: s?.instructions })
+      await saveSetting('studio', { ...cur, model: s?.model, effort: s?.effort, instructions: s?.instructions, monthlyBudgetUsd: s?.monthlyBudgetUsd })
       toast('Stüdyo ayarları kaydedildi')
     } catch (e) {
       toast((e as Error).message, 'error')
@@ -64,7 +110,7 @@ function StudioCard() {
           {status && !status.ok && <Callout tone="amber" title="Kurulum gerekli">{status.error} — Ayrıntılı adımlar: docs/yonetim-paneli.md</Callout>}
           <div className="grid gap-5 sm:grid-cols-2">
             <Field label="Model" help={`Boş bırakılırsa sunucudaki varsayılan kullanılır${status?.model ? ` (şu an: ${status.model})` : ''}.`}>
-              <TextInput value={s.model ?? ''} onChange={(model) => setS({ ...s, model })} placeholder="gpt-5" list="studio-models" />
+              <TextInput value={s.model ?? ''} onChange={(model) => setS({ ...s, model })} placeholder="gpt-5.1" list="studio-models" />
               <datalist id="studio-models">
                 {MODELS.map((m) => (
                   <option key={m} value={m} />
@@ -84,6 +130,15 @@ function StudioCard() {
               />
             </Field>
           </div>
+          <Field label="Aylık AI bütçesi ($)" help="Bu ayın tahmini harcaması bu tutara ulaşınca yeni üretim başlatılmaz. 0 ya da boş: sınırsız.">
+            <TextInput
+              value={s.monthlyBudgetUsd ? String(s.monthlyBudgetUsd) : ''}
+              onChange={(v) => setS({ ...s, monthlyBudgetUsd: Math.max(0, Number(v.replace(',', '.')) || 0) || undefined })}
+              inputMode="decimal"
+              placeholder="ör. 20"
+              className="max-w-40"
+            />
+          </Field>
           <Field label="Kalıcı yönergeler" help="Her üretimde asistana söylenir. Örn. “Her etkinlikte Aslı Öğretmen maskotu olsun”, “Renk paletinde pastel tonlar kullan”.">
             <TextArea value={s.instructions ?? ''} onChange={(instructions) => setS({ ...s, instructions })} minRows={4} placeholder="Örn. Oyunlarda süre baskısı kullanma; yanlış cevapta her zaman ipucu ver." />
           </Field>
@@ -207,7 +262,7 @@ function AdminsCard({ email }: { email: string }) {
           </p>
           <div className="flex flex-wrap gap-2">
             <TextInput value={newEmail} onChange={setNewEmail} placeholder="ogretmen@eposta.com" type="email" autoComplete="off" className="min-w-56 flex-1" />
-            <TextInput value={newPw} onChange={setNewPw} placeholder="Şifre (en az 6 karakter)" type="text" autoComplete="new-password" className="min-w-48 flex-1" />
+            <TextInput value={newPw} onChange={setNewPw} placeholder="Şifre (en az 8 karakter)" type="text" autoComplete="new-password" className="min-w-48 flex-1" />
             <Select
               value={role}
               onChange={setRole}
@@ -236,7 +291,7 @@ function PasswordCard() {
   const [pw2, setPw2] = useState('')
   const [busy, setBusy] = useState(false)
   const save = async () => {
-    if (pw.length < 6) return toast('Şifre en az 6 karakter olmalı', 'error')
+    if (pw.length < 8) return toast('Şifre en az 8 karakter olmalı', 'error')
     if (pw !== pw2) return toast('Şifreler aynı değil', 'error')
     setBusy(true)
     const { error } = await sb.auth.updateUser({ password: pw })

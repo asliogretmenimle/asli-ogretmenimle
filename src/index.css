@@ -132,3 +132,32 @@
     display: none;
   }
 }
+
+/* Yazdırılabilir belgeler (ders planı, çalışma kâğıdı, LGS kitapçığı, rapor → "PDF olarak kaydet").
+   Yalnızca yazdırma sırasında body.ao-printing olur; diğer sayfaların yazdırılması etkilenmez. */
+.ao-print {
+  display: none;
+}
+@media print {
+  body.ao-printing > *:not(.ao-print) {
+    display: none !important;
+  }
+  body.ao-printing .ao-print {
+    display: block !important;
+    print-color-adjust: exact;
+    -webkit-print-color-adjust: exact;
+  }
+  body.ao-printing {
+    background: #fff !important;
+  }
+  .ao-print .break-before {
+    break-before: page;
+  }
+  .ao-print .avoid-break {
+    break-inside: avoid;
+  }
+}
+@page {
+  size: A4;
+  margin: 14mm 12mm;
+}

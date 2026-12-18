@@ -101,7 +101,16 @@ export interface StreamEvent {
   type: string
   sequence_number?: number
   delta?: string
-  response?: { id?: string; status?: string; error?: { message?: string } | null; incomplete_details?: { reason?: string } | null; output?: unknown[] }
+  response?: {
+    id?: string
+    status?: string
+    error?: { message?: string } | null
+    incomplete_details?: { reason?: string } | null
+    output?: unknown[]
+    model?: string
+    reasoning?: { effort?: string | null } | null
+    usage?: import('./usage').OpenAIUsage | null
+  }
   item_id?: string
   summary_index?: number
   message?: string

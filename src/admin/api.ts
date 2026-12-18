@@ -156,6 +156,8 @@ export interface StudioSettings {
   effort?: 'auto' | 'minimal' | 'low' | 'medium' | 'high'
   instructions?: string
   autoDeploy?: boolean
+  /** Aylık tahmini AI harcama sınırı (dolar); 0/boş: sınırsız */
+  monthlyBudgetUsd?: number
 }
 
 export async function loadSetting<T>(key: string): Promise<T | null> {

@@ -14,7 +14,8 @@ import type { ManipulativeTool } from '../data/types'
 import { getPageContent } from '../cms/pageContent'
 import { lessonPage } from '../cms/pages/onlineOzelDers'
 import { gameKeyword, interactionKeyword, outcomeKeyword, themeKeyword, toolKeyword } from '../data/seoKeywords'
-import { guideBySlug, guides, guidesUpdated, type Guide } from '../data/guides'
+import { fullGuides, guideIndex, guideIndexBySlug, guidesUpdated, type GuideMeta } from '../data/guideIndex'
+import type { Guide } from '../data/guides'
 import { gradeContent } from '../data/gradeContent'
 import { TEST_PATH, testPath } from '../data/tests'
 
@@ -520,7 +521,7 @@ export function guidesIndexSeo(): PageSeo {
   const path = GUIDES_PATH
   return {
     title: withBrand('Matematik Konu Anlatımı – Örnekli Rehberler'),
-    description: clip(`Kısa ve örnekli matematik konu anlatımları: ${guides.slice(0, 6).map((g) => lower(g.seoTitle.split('?')[0])).join(', ')} ve daha fazlası. Her rehberde interaktif etkinlikler.`),
+    description: clip(`Kısa ve örnekli matematik konu anlatımları: ${guideIndex.slice(0, 6).map((g) => lower(g.seoTitle.split('?')[0])).join(', ')} ve daha fazlası. Her rehberde interaktif etkinlikler.`),
     path,
     jsonLd: graph(
       {
@@ -529,15 +530,17 @@ export function guidesIndexSeo(): PageSeo {
         name: 'Matematik Konu Anlatımları',
         inLanguage: 'tr-TR',
         isPartOf: { '@id': SITE_ID },
-        hasPart: guides.map((g) => ({ '@type': 'Article', headline: g.title, url: abs(`${GUIDES_PATH}/${g.slug}`) })),
+        hasPart: guideIndex.map((g) => ({ '@type': 'Article', headline: g.title, url: abs(`${GUIDES_PATH}/${g.slug}`) })),
       },
       breadcrumb([{ name: 'Konu Anlatımları', path }]),
     ),
   }
 }
 
-export function guideSeo(g: Guide): PageSeo {
+export function guideSeo(g: GuideMeta | Guide): PageSeo {
   const path = `${GUIDES_PATH}/${g.slug}`
+  // SSS tam metindedir: rehber sayfasında ve derlemede yüklüdür (bkz. data/guideIndex.ts)
+  const faq = ('faq' in g ? g.faq : fullGuides.bySlug?.[g.slug]?.faq) ?? []
   return {
     title: withBrand(g.seoTitle),
     description: clip(g.description),
@@ -559,7 +562,7 @@ export function guideSeo(g: Guide): PageSeo {
         educationalLevel: g.grades.map((x) => gradeInfo[x].label),
         about: g.outcomes.map((c) => ({ '@type': 'Thing', name: outcomeKw(c) })),
       },
-      { '@type': 'FAQPage', mainEntity: g.faq.map((f) => ({ '@type': 'Question', name: f.q, acceptedAnswer: { '@type': 'Answer', text: f.a } })) },
+      ...(faq.length ? [{ '@type': 'FAQPage', mainEntity: faq.map((f) => ({ '@type': 'Question', name: f.q, acceptedAnswer: { '@type': 'Answer', text: f.a } })) }] : []),
       teacher,
       breadcrumb([
         { name: 'Konu Anlatımları', path: GUIDES_PATH },
@@ -814,7 +817,7 @@ export function baseSeoForPath(pathname: string, findActivity: (id: string) => A
     return t ? toolSeo(t) : null
   }
   if (a === GUIDES_PATH.slice(1)) {
-    const gd = guideBySlug[b]
+    const gd = guideIndexBySlug[b]
     return gd ? guideSeo(gd) : null
   }
   if (a === 'etkilesim') {

@@ -39,6 +39,7 @@ import { Badge, Button, Empty, IconButton, Segmented, Select, cx, inputCls, useT
 import {
   applyEdits,
   buildQuizActivity,
+  planSave,
   emptyMeta,
   kindMeta,
   nowIso,
@@ -49,6 +50,7 @@ import {
   type StudioVersion,
 } from './model'
 import { Dots, useImageAttach } from './parts'
+import { recordUsage, type OpenAIUsage } from './usage'
 import { PublishDialog } from './PublishDialog'
 
 const Quiz = lazy(() => import('../../engine/Quiz'))
@@ -106,15 +108,33 @@ export function StudioWorkspace() {
   }, [])
 
   // ------------------------------------------------------------------ kayıt
+  // Kayıtlar sıraya konur (geç kalan bir kayıt yenisinin üzerine yazamaz) ve yalnızca değişen alanlar /
+  // tek bir sürüm gönderilir: her mesajda tüm sürümlerin HTML'ini yeniden yüklemek gereksizdi.
+  const saved = useRef<StudioSession | null>(null)
+  const saveChain = useRef<Promise<void>>(Promise.resolve())
   const persist = useCallback(
-    async (next: StudioSession) => {
+    (next: StudioSession) => {
       sref.current = next
       setSession(next)
-      const { error } = await sb
-        .from('studio_sessions')
-        .update({ title: next.title, kind: next.kind, grade: next.grade, messages: next.messages, versions: next.versions, current: next.current, entry_id: next.entry_id })
-        .eq('id', next.id)
-      if (error) toast(`Çalışma kaydedilemedi: ${error.message}`, 'error')
+      const run = async () => {
+        const steps = planSave(saved.current, next)
+        if (steps === null) {
+          const { error } = await sb
+            .from('studio_sessions')
+            .update({ title: next.title, kind: next.kind, grade: next.grade, messages: next.messages, versions: next.versions, current: next.current, entry_id: next.entry_id })
+            .eq('id', next.id)
+          if (error) throw error
+        } else {
+          for (const step of steps) {
+            const { error } = await sb.rpc('studio_save', step)
+            if (error) throw error
+          }
+        }
+        saved.current = next
+      }
+      const p = saveChain.current.then(run).catch((e: { message?: string }) => toast(`Çalışma kaydedilemedi: ${e.message ?? e}`, 'error'))
+      saveChain.current = p
+      return p
     },
     [toast],
   )
@@ -126,16 +146,31 @@ export function StudioWorkspace() {
   }
 
   // ------------------------------------------------------------------ üretim
-  const finishWithError = async (jobId: string | null, text: string, prompt?: string) => {
-    await patch((s) => ({ ...s, messages: [...s.messages.filter((m) => !(jobId && m.pending === jobId)), { role: 'error', text, at: nowIso(), prompt }] }))
+  /** Bir üretimin bağlamı: gösterilen istek, kaçıncı yeniden deneme, düzenlemelerin uygulanacağı HTML */
+  interface RunCtx {
+    shown: string
+    retry: number
+    baseHtml?: string
+  }
+
+  const noteUsage = (jobId: string, u: { usage?: OpenAIUsage | null; model?: string | null; effort?: string | null } | null | undefined) => {
+    if (u?.usage) recordUsage({ responseId: jobId, usage: u.usage, model: u.model, effort: u.effort, mode: 'studio', sessionId: sref.current?.id })
+  }
+
+  const finishWithError = async (jobId: string | null, text: string, prompt?: string, recoverable = true) => {
+    await patch((s) => ({
+      ...s,
+      messages: [...s.messages.filter((m) => !(jobId && m.pending === jobId)), { role: 'error', text, at: nowIso(), prompt, ...(jobId && recoverable ? { job: jobId } : {}) }],
+    }))
     setGen(null)
     setLive(null)
     if (prompt) setDraft((d) => d || prompt)
   }
 
-  const handleResult = async (r: StudioResult, jobId: string, prompt: string, wasRetry: boolean) => {
+  const handleResult = async (r: StudioResult, jobId: string, ctx: RunCtx) => {
     const s = sref.current
     if (!s) return
+    const prompt = ctx.shown
     const prev = s.versions[s.current] as StudioVersion | undefined
     const baseMeta = prev?.meta ?? emptyMeta(s.grade, outcomeRef.current)
     const meta = { ...baseMeta, ...(r.meta ?? {}) }
@@ -145,17 +180,35 @@ export function StudioWorkspace() {
     }
     if (!meta.outcomes?.length && outcomeRef.current) meta.outcomes = [outcomeRef.current]
     if (!meta.grades?.length && s.grade) meta.grades = [s.grade]
+    const done = (m: StudioMessage) => m.pending !== jobId && m.job !== jobId
 
     let version: StudioVersion | null = null
     let note = ''
+    const base = ctx.baseHtml ?? prev?.html
     if (s.kind !== 'test' && r.html?.trim()) {
       version = { html: r.html, meta, at: nowIso(), prompt }
-    } else if (s.kind !== 'test' && r.edits?.length && prev?.html) {
-      const { html, failed } = applyEdits(prev.html, r.edits)
-      if (failed.length && !wasRetry) {
-        // Düzenleme yerini bulamadı: bir kez tam belge iste
-        await patch((x) => ({ ...x, messages: x.messages.filter((m) => m.pending !== jobId) }))
-        await generate(`Önceki düzenlemeler uygulanamadı (metin bulunamadı). Lütfen tüm HTML belgesini 'html' alanında eksiksiz döndür. Asıl istek: ${prompt}`, [], { hideUser: true, retry: true, originalPrompt: prompt })
+    } else if (s.kind !== 'test' && r.edits?.length && base) {
+      const { html, failed } = applyEdits(base, r.edits)
+      if (failed.length && ctx.retry < 2) {
+        await patch((x) => ({ ...x, messages: x.messages.filter(done) }))
+        if (ctx.retry === 0) {
+          // 1. kademe: bulunanlar uygulandı; yalnızca bulunamayan düzenlemeleri yeniden iste (tüm belgeyi değil)
+          const list = failed.map((f, i) => `${i + 1}) bulunamayan find:\n${f.find.slice(0, 1500)}\n   yerine gelecek replace:\n${f.replace.slice(0, 1500)}`).join('\n\n')
+          await generate(
+            `Önceki cevabındaki ${failed.length} düzenlemenin "find" metni belgede bulunamadı. Diğer düzenlemeler uygulandı ve MEVCUT ÇALIŞMA'ya işlendi. ` +
+              `Yalnızca aşağıdaki değişiklikleri, MEVCUT ÇALIŞMA'dan BİREBİR kopyalanmış "find" parçalarıyla yeniden "edits" olarak ver (html = null):\n\n${list}\n\nAsıl istek: ${prompt}`,
+            [],
+            { hideUser: true, retry: 1, originalPrompt: prompt, baseHtml: html },
+          )
+        } else {
+          // 2. kademe: yine olmadıysa tam belge iste
+          await generate(`Düzenlemeler yine uygulanamadı (metin bulunamadı). Lütfen tüm HTML belgesini 'html' alanında eksiksiz döndür. Asıl istek: ${prompt}`, [], {
+            hideUser: true,
+            retry: 2,
+            originalPrompt: prompt,
+            baseHtml: html,
+          })
+        }
         return
       }
       if (failed.length) note = ` (${failed.length} düzenleme uygulanamadı)`
@@ -164,10 +217,10 @@ export function StudioWorkspace() {
       version = { quiz: r.quiz, meta, at: nowIso(), prompt }
     }
 
-    const versions = version ? [...s.versions, version] : s.versions
+    const versions = version ? [...s.versions, version] : s.versions.slice()
     const idx = version ? versions.length - 1 : s.current
     // Meta değiştiyse (sürüm oluşmasa da) mevcut sürüme yaz
-    if (!version && prev) versions[s.current] = { ...prev, meta }
+    if (!version && prev && r.meta) versions[s.current] = { ...prev, meta }
     const firstVersion = !!version && s.versions.length === 0
     const msg: StudioMessage = { role: 'assistant', text: (r.reply || (version ? 'Hazır.' : '')) + note, at: nowIso(), ...(version ? { version: idx } : {}) }
     await persist({
@@ -175,7 +228,7 @@ export function StudioWorkspace() {
       title: firstVersion && meta.title ? meta.title : s.title,
       versions,
       current: idx,
-      messages: [...s.messages.filter((m) => m.pending !== jobId), msg],
+      messages: [...s.messages.filter(done), msg],
     })
     setGen(null)
     setLive(null)
@@ -187,19 +240,45 @@ export function StudioWorkspace() {
     }
   }
 
-  const pollJob = async (jobId: string, prompt: string, wasRetry: boolean) => {
+  type PollResult = { status: string; result?: StudioResult; error?: string; usage?: OpenAIUsage | null; model?: string | null; effort?: string | null }
+
+  const pollJob = async (jobId: string, ctx: RunCtx) => {
     let fails = 0
     while (alive.current) {
       await sleep(POLL_MS)
       if (!alive.current || stopRef.current === jobId) return
       try {
-        const r = await studioCall<{ status: string; result?: StudioResult; error?: string }>({ action: 'poll', id: jobId })
+        const r = await studioCall<PollResult>({ action: 'poll', id: jobId })
         fails = 0
-        if (r.status === 'completed' && r.result) return handleResult(r.result, jobId, prompt, wasRetry)
-        if (r.status === 'failed') return finishWithError(jobId, r.error ?? 'Üretim başarısız oldu.', prompt)
+        if (r.status === 'completed' || r.status === 'failed') noteUsage(jobId, r)
+        if (r.status === 'completed' && r.result) return handleResult(r.result, jobId, ctx)
+        if (r.status === 'failed') return finishWithError(jobId, r.error ?? 'Üretim başarısız oldu.', ctx.shown, false)
       } catch (e) {
-        if (++fails >= 5) return finishWithError(jobId, `Bağlantı sorunu: ${(e as Error).message}`, prompt)
+        if (++fails >= 5) return finishWithError(jobId, `Bağlantı sorunu: ${(e as Error).message}`, ctx.shown)
       }
+    }
+  }
+
+  /** Hata almış bir üretimin sonucunu OpenAI'den yeniden almaya çalışır (iş çoğu zaman tamamlanmıştır) */
+  const recover = async (jobId: string, prompt: string) => {
+    if (gen) return
+    setGen({ jobId, startedAt: Date.now() })
+    try {
+      const r = await studioCall<PollResult>({ action: 'poll', id: jobId })
+      if (r.status === 'completed' || r.status === 'failed') noteUsage(jobId, r)
+      if (r.status === 'completed' && r.result) return await handleResult(r.result, jobId, { shown: prompt, retry: 0 })
+      if (r.status === 'failed') {
+        setGen(null)
+        await patch((s) => ({ ...s, messages: s.messages.map((m) => (m.job === jobId ? { ...m, job: undefined, text: r.error ?? m.text } : m)) }))
+        return toast(`Sonuç kurtarılamadı: ${r.error ?? 'üretim başarısız olmuş'}`, 'error')
+      }
+      // Hâlâ sürüyor: izlemeye devam et
+      await patch((s) => ({ ...s, messages: [...s.messages.filter((m) => m.job !== jobId), { role: 'assistant', text: '', at: nowIso(), pending: jobId, prompt }] }))
+      setPane('preview')
+      return runStream({ resumeId: jobId, ctx: { shown: prompt, retry: 0 } })
+    } catch (e) {
+      setGen(null)
+      toast(`Sonuç kurtarılamadı: ${(e as Error).message}`, 'error')
     }
   }
 
@@ -207,7 +286,8 @@ export function StudioWorkspace() {
    * Canlı akış: model yazdıkça önizleme oluşur. Bağlantı koparsa kaldığı yerden sürdürür;
    * hiç akış alınamazsa (eski sunucu sürümü vb.) sorgulamaya (poll) düşer.
    */
-  const runStream = async (opts: { startBody?: Record<string, unknown>; resumeId?: string; shown: string; wasRetry: boolean; withUser?: StudioSession }) => {
+  const runStream = async (opts: { startBody?: Record<string, unknown>; resumeId?: string; ctx: RunCtx; withUser?: StudioSession }) => {
+    const shown = opts.ctx.shown
     let jobId = opts.resumeId ?? ''
     let seq = 0
     let text = ''
@@ -215,6 +295,7 @@ export function StudioWorkspace() {
     let completed: StreamEvent['response'] | null = null
     let failed: string | null = null
     let streamBroken = false
+    let finalResp: StreamEvent['response'] | null = null
     let rotated = false
     let received = 0
     let state = emptyLive()
@@ -244,7 +325,7 @@ export function StudioWorkspace() {
             jobId = e.response.id
             setGen((g) => (g ? { ...g, jobId } : { jobId, startedAt: Date.now() }))
             const base = opts.withUser ?? sref.current
-            if (base) persist({ ...base, messages: [...base.messages, { role: 'assistant', text: '', at: nowIso(), pending: jobId, prompt: opts.shown }] })
+            if (base) persist({ ...base, messages: [...base.messages, { role: 'assistant', text: '', at: nowIso(), pending: jobId, prompt: shown }] })
           }
           break
         case 'response.reasoning_summary_part.added':
@@ -259,11 +340,14 @@ export function StudioWorkspace() {
           break
         case 'response.completed':
           completed = e.response ?? {}
+          finalResp = completed
           break
         case 'response.incomplete':
+          finalResp = e.response ?? null
           failed = e.response?.incomplete_details?.reason === 'max_output_tokens' ? 'Çıktı çok uzun olduğu için yarıda kesildi. İsteği daha küçük parçalara bölün.' : 'Üretim tamamlanamadı.'
           break
         case 'response.failed':
+          finalResp = e.response ?? null
           failed = e.response?.error?.message ?? 'Üretim başarısız oldu.'
           break
         case 'error':
@@ -301,7 +385,7 @@ export function StudioWorkspace() {
             jobId = r.json.id
             setGen((g) => (g ? { ...g, jobId } : { jobId, startedAt: Date.now() }))
             const base = opts.withUser ?? sref.current
-            if (base) await persist({ ...base, messages: [...base.messages, { role: 'assistant', text: '', at: nowIso(), pending: jobId, prompt: opts.shown }] })
+            if (base) await persist({ ...base, messages: [...base.messages, { role: 'assistant', text: '', at: nowIso(), pending: jobId, prompt: shown }] })
           }
           fallbackToPoll = true
           break
@@ -312,7 +396,7 @@ export function StudioWorkspace() {
           if (timer) clearTimeout(timer)
           setLive(null)
           if (opts.withUser) await persist(opts.withUser)
-          return finishWithError(null, e instanceof StreamStalled ? 'Stüdyo sunucusu yanıt vermedi. Tekrar deneyin.' : (e as Error).message, opts.shown)
+          return finishWithError(null, e instanceof StreamStalled ? 'Stüdyo sunucusu yanıt vermedi. Tekrar deneyin.' : (e as Error).message, shown)
         }
       }
       if (!jobId || completed || failed || !alive.current) break
@@ -320,16 +404,18 @@ export function StudioWorkspace() {
 
       if (streamBroken) {
         // OpenAI akışı sürdüremedi (iş bitmiş olabilir): durumu bir kez sor
-        const r = await studioCall<{ status: string; result?: StudioResult; error?: string }>({ action: 'poll', id: jobId }).catch(() => null)
+        const r = await studioCall<PollResult>({ action: 'poll', id: jobId }).catch(() => null)
         if (!alive.current || stopRef.current === jobId) return
+        if (r && (r.status === 'completed' || r.status === 'failed')) noteUsage(jobId, r)
         if (r?.status === 'completed' && r.result) {
           if (timer) clearTimeout(timer)
           abortRef.current = null
-          return handleResult(r.result, jobId, opts.shown, opts.wasRetry)
+          return handleResult(r.result, jobId, opts.ctx)
         }
         if (r?.status === 'failed') {
-          failed = r.error ?? 'Üretim başarısız oldu.'
-          break
+          if (timer) clearTimeout(timer)
+          abortRef.current = null
+          return finishWithError(jobId, r.error ?? 'Üretim başarısız oldu.', shown, false)
         }
       }
 
@@ -343,7 +429,9 @@ export function StudioWorkspace() {
     abortRef.current = null
     if (!alive.current || (jobId && stopRef.current === jobId)) return
 
-    if (failed) return finishWithError(jobId || null, failed, opts.shown)
+    const fr = finalResp as StreamEvent['response'] | null
+    if (fr) noteUsage(jobId, { usage: fr.usage, model: fr.model, effort: fr.reasoning?.effort })
+    if (failed) return finishWithError(jobId || null, failed, shown, false)
     if (completed) {
       const finalText = responseText(completed) || text
       let result: StudioResult | null = null
@@ -352,21 +440,21 @@ export function StudioWorkspace() {
       } catch {
         result = null
       }
-      if (!result) return jobId ? pollJob(jobId, opts.shown, opts.wasRetry) : finishWithError(null, 'Modelin cevabı okunamadı. Tekrar deneyin.', opts.shown)
+      if (!result) return jobId ? pollJob(jobId, opts.ctx) : finishWithError(null, 'Modelin cevabı okunamadı. Tekrar deneyin.', shown)
       state = { ...liveFromText(finalText, state), thoughts: thoughts.filter((t) => t.trim()), phase: 'done' }
       setLive(state)
       await sleep(900)
       if (!alive.current) return
-      return handleResult(result, jobId, opts.shown, opts.wasRetry)
+      return handleResult(result, jobId, opts.ctx)
     }
     if (jobId) {
       if (!fallbackToPoll) setLive((l) => (l ? { ...l, phase: l.phase === 'connecting' ? 'thinking' : l.phase } : l))
-      return pollJob(jobId, opts.shown, opts.wasRetry)
+      return pollJob(jobId, opts.ctx)
     }
-    return finishWithError(null, 'Stüdyo sunucusundan cevap alınamadı.', opts.shown)
+    return finishWithError(null, 'Stüdyo sunucusundan cevap alınamadı.', shown)
   }
 
-  const generate = async (prompt: string, images: string[], opts: { hideUser?: boolean; retry?: boolean; originalPrompt?: string } = {}) => {
+  const generate = async (prompt: string, images: string[], opts: { hideUser?: boolean; retry?: number; originalPrompt?: string; baseHtml?: string } = {}) => {
     const s = sref.current
     if (!s || !prompt.trim()) return
     const userMsg: StudioMessage | null = opts.hideUser ? null : { role: 'user', text: prompt, at: nowIso(), ...(images.length ? { images: images.length } : {}) }
@@ -386,11 +474,11 @@ export function StudioWorkspace() {
         outcome: outcomeRef.current ?? cur?.meta.outcomes?.[0] ?? null,
         prompt,
         history,
-        current: cur ? { meta: cur.meta, html: cur.html ?? null, quiz: cur.quiz ?? null } : null,
+        current: cur ? { meta: cur.meta, html: opts.baseHtml ?? cur.html ?? null, quiz: cur.quiz ?? null } : null,
         images,
+        session: s.id,
       },
-      shown,
-      wasRetry: !!opts.retry,
+      ctx: { shown, retry: opts.retry ?? 0, baseHtml: opts.baseHtml },
       withUser,
     })
   }
@@ -411,7 +499,7 @@ export function StudioWorkspace() {
     abortRef.current?.abort()
     studioCall({ action: 'cancel', id: g.jobId }).catch(() => {})
     const pending = sref.current?.messages.find((m) => m.pending === g.jobId)
-    await finishWithError(g.jobId, 'Üretim durduruldu.', pending?.prompt)
+    await finishWithError(g.jobId, 'Üretim durduruldu.', pending?.prompt, false)
   }
 
   // ------------------------------------------------------------------ yükleme
@@ -423,6 +511,7 @@ export function StudioWorkspace() {
       if (error || !data) return setLoadError(error?.message ?? 'Çalışma bulunamadı')
       const s = { ...(data as StudioSession), messages: (data.messages ?? []) as StudioMessage[], versions: (data.versions ?? []) as StudioVersion[] }
       sref.current = s
+      saved.current = s
       setSession(s)
       setView(s.current)
       setPreviewGrade(s.grade ?? s.versions[s.current]?.meta.grades?.[0] ?? 3)
@@ -434,7 +523,7 @@ export function StudioWorkspace() {
         // Sayfa yeniden açıldı: devam eden üretimi izlemeyi sürdür
         setGen({ jobId: last.pending, startedAt: new Date(last.at).getTime() })
         setPane('preview')
-        runStream({ resumeId: last.pending, shown: last.prompt ?? '', wasRetry: false })
+        runStream({ resumeId: last.pending, ctx: { shown: last.prompt ?? '', retry: 0 } })
       } else if (st?.initialPrompt && s.messages.length === 0) {
         navigate(location.pathname, { replace: true, state: null })
         setPane('chat')
@@ -571,6 +660,7 @@ export function StudioWorkspace() {
                   setPane('preview')
                 }}
                 onRetry={m.role === 'error' && m.prompt && !gen ? () => generate(m.prompt!, [], { hideUser: true }) : undefined}
+                onRecover={m.role === 'error' && m.job && !gen ? () => recover(m.job!, m.prompt ?? '') : undefined}
               />
             ))}
             {gen && (
@@ -850,7 +940,7 @@ function TitleInput({ value, onSave }: { value: string; onSave: (v: string) => v
   )
 }
 
-function ChatBubble({ m, active, onVersion, onRetry }: { m: StudioMessage; active: boolean; onVersion: (v: number) => void; onRetry?: () => void }) {
+function ChatBubble({ m, active, onVersion, onRetry, onRecover }: { m: StudioMessage; active: boolean; onVersion: (v: number) => void; onRetry?: () => void; onRecover?: () => void }) {
   if (m.role === 'user')
     return (
       <div className="flex justify-end">
@@ -867,10 +957,19 @@ function ChatBubble({ m, active, onVersion, onRetry }: { m: StudioMessage; activ
           <TriangleAlert size={16} className="mt-0.5 shrink-0" />
           <span className="min-w-0">{m.text}</span>
         </p>
-        {onRetry && (
-          <Button size="sm" variant="secondary" className="mt-2" icon={<RotateCcw size={14} />} onClick={onRetry}>
-            Tekrar dene
-          </Button>
+        {(onRecover || onRetry) && (
+          <div className="mt-2 flex flex-wrap gap-2">
+            {onRecover && (
+              <Button size="sm" variant="secondary" icon={<Download size={14} />} onClick={onRecover} title="Üretim büyük ihtimalle tamamlandı: sonucu yeniden üretmeden (ücretsiz) almayı dene">
+                Sonucu kurtar
+              </Button>
+            )}
+            {onRetry && (
+              <Button size="sm" variant={onRecover ? 'ghost' : 'secondary'} icon={<RotateCcw size={14} />} onClick={onRetry}>
+                Tekrar dene
+              </Button>
+            )}
+          </div>
         )}
       </div>
     )

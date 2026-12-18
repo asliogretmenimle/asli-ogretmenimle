@@ -4,13 +4,15 @@
   "version": "1.0.0",
   "type": "module",
   "scripts": {
-    "dev": "vite",
-    "build": "tsc -b && vite build && tsx scripts/prerender.ts",
+    "dev": "tsx scripts/gen-guide-index.ts && vite",
+    "build": "tsx scripts/gen-guide-index.ts && tsc -b && vite build && tsx scripts/prerender.ts",
     "prerender": "tsx scripts/prerender.ts",
     "preview": "vite preview",
     "typecheck": "tsc -b",
     "validate": "tsx scripts/validate-content.ts",
-    "indexnow": "tsx scripts/indexnow.ts"
+    "indexnow": "tsx scripts/indexnow.ts",
+    "gen": "tsx scripts/gen-guide-index.ts",
+    "test": "tsx --test tests/*.test.ts"
   },
   "dependencies": {
     "@dnd-kit/core": "^6.3.1",

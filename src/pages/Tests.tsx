@@ -5,7 +5,7 @@ import { findTheme, gradeInfo, grades, isGrade } from '../data/curriculum'
 import { useGradeActivities } from '../data/activityStore'
 import { TEST_PATH, TEST_SIZES, drawTest, testItems, testPath, testThemes } from '../data/tests'
 import type { Grade, QuizActivity, Theme } from '../data/types'
-import { guides } from '../data/guides'
+import { guideIndex } from '../data/guideIndex'
 import { usePageTitle } from '../components/Layout'
 import { PageHeader } from '../components/Catalog'
 import { ShareButton } from '../components/ShareButton'
@@ -106,7 +106,7 @@ function TestView({ grade, theme }: { grade: Grade; theme?: Theme }) {
     setRun((r) => r + 1)
   }
 
-  const relatedGuides = theme ? guides.filter((x) => x.outcomes.some((c) => theme.outcomes.some((o) => o.code === c))) : []
+  const relatedGuides = theme ? guideIndex.filter((x) => x.outcomes.some((c) => theme.outcomes.some((o) => o.code === c))) : []
   const back = theme ? { to: testPath(grade), label: `${info.label} testleri` } : { to: TEST_PATH, label: 'Tüm testler' }
 
   return (

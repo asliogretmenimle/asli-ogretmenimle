@@ -56,6 +56,8 @@ export interface StudioMessage {
   pending?: string
   /** Hata mesajında: tekrar denenecek istek */
   prompt?: string
+  /** Hata mesajında: OpenAI'deki iş kimliği. İş aslında tamamlanmışsa sonucu yeniden üretmeden kurtarmak için */
+  job?: string
 }
 
 export interface StudioSession {
@@ -73,7 +75,8 @@ export interface StudioSession {
 export interface StudioResult {
   reply: string
   kind: StudioKind
-  meta: StudioMeta
+  /** Değişmediyse null (çıktı tokenı tasarrufu) */
+  meta: StudioMeta | null
   html: string | null
   edits: { find: string; replace: string }[] | null
   quiz: StudioQuiz | null
@@ -185,19 +188,69 @@ function rangeToGrades(r: string): number[] {
 }
 
 /** Kod parçalarını değiştirir; bulunamayanları döndürür */
-export function applyEdits(html: string, edits: { find: string; replace: string }[]) {
+export interface StudioEdit {
+  find: string
+  replace: string
+}
+
+const escapeRe = (t: string) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+/**
+ * Model "find" metnini çoğu zaman doğru yazar ama girinti / satır sonu / boşluk farkı olabilir.
+ * Birebir bulunamazsa boşluklara duyarsız eşleşme dener (metnin kendisi aynı olmalı).
+ */
+export function findLoose(hay: string, needle: string): { index: number; length: number } | null {
+  const exact = hay.indexOf(needle)
+  if (exact >= 0) return { index: exact, length: needle.length }
+  const t = needle.trim()
+  if (t.length < 6) return null
+  const m = new RegExp(t.split(/\s+/).map(escapeRe).join('\\s+')).exec(hay)
+  return m ? { index: m.index, length: m[0].length } : null
+}
+
+/** Düzenlemeleri sırayla uygular; bulunamayanları döndürür */
+export function applyEdits(html: string, edits: StudioEdit[]) {
   let out = html
-  const failed: string[] = []
+  const failed: StudioEdit[] = []
   for (const e of edits) {
     if (!e.find) continue
-    const i = out.indexOf(e.find)
-    if (i < 0) {
-      failed.push(e.find)
+    const at = findLoose(out, e.find)
+    if (!at) {
+      failed.push(e)
       continue
     }
-    out = out.slice(0, i) + e.replace + out.slice(i + e.find.length)
+    out = out.slice(0, at.index) + e.replace + out.slice(at.index + at.length)
   }
   return { html: out, failed }
+}
+
+/** studio_save çağrıları: yalnızca değişen alanlar ve değişen sürümler (bkz. supabase/migrations/…_v3.sql) */
+export interface SaveStep {
+  p_id: string
+  p_fields: Record<string, unknown>
+  p_version_index: number | null
+  p_version: StudioVersion | null
+}
+
+const SAVE_FIELDS = ['title', 'kind', 'grade', 'messages', 'current', 'entry_id'] as const
+
+/**
+ * Son kaydedilen hâl ile yeni hâli karşılaştırır. Nesneler değişmez (immutable) güncellendiği için
+ * referans karşılaştırması yeterlidir. Sürüm silinmişse (dizi kısaldıysa) null: tam kayıt gerekir.
+ */
+export function planSave(prev: StudioSession | null, next: StudioSession): SaveStep[] | null {
+  if (!prev || next.versions.length < prev.versions.length) return null
+  const fields: Record<string, unknown> = {}
+  for (const k of SAVE_FIELDS) if (prev[k] !== next[k]) fields[k] = next[k]
+  const changed: number[] = []
+  next.versions.forEach((v, i) => v !== prev.versions[i] && changed.push(i))
+  const steps: SaveStep[] = []
+  if (Object.keys(fields).length || !changed.length) {
+    const i = changed.shift()
+    steps.push({ p_id: next.id, p_fields: fields, p_version_index: i ?? null, p_version: i === undefined ? null : next.versions[i] })
+  }
+  for (const i of changed) steps.push({ p_id: next.id, p_fields: {}, p_version_index: i, p_version: next.versions[i] })
+  return steps.length === 1 && !Object.keys(steps[0].p_fields).length && steps[0].p_version === null ? [] : steps
 }
 
 /** Önizleme ve yayın için QuizActivity */

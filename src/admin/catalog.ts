@@ -9,6 +9,8 @@ import type { InteractionMeta } from '../interactions/types'
 import type { ToolMeta } from '../manipulatives/meta'
 import { toolGrades } from '../manipulatives/meta'
 import type { Guide } from '../data/guides'
+// Panel tam rehber metinleriyle çalışır (düzenleme, karşılaştırma): modül yüklenince overlay'e kaydolur
+import '../data/guides'
 import type { Activity, ExternalLink, Grade } from '../data/types'
 import { outcomeByCode } from '../data/curriculum'
 import type { Tone } from './ui'

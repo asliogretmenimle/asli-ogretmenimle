@@ -36,6 +36,24 @@
           "value": "noindex, nofollow"
         }
       ]
+    },
+    {
+      "source": "/lgs-deneme/(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex, nofollow"
+        }
+      ]
+    },
+    {
+      "source": "/api/(.*)",
+      "headers": [
+        {
+          "key": "X-Robots-Tag",
+          "value": "noindex"
+        }
+      ]
     }
   ],
   "rewrites": [
@@ -45,6 +63,10 @@
     },
     {
       "source": "/yonetim/(.*)",
+      "destination": "/404.html"
+    },
+    {
+      "source": "/lgs-deneme/(.*)",
       "destination": "/404.html"
     }
   ]

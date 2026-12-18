@@ -12,7 +12,8 @@ import { gameMeta, gameMetaById, type GameId, type GameMeta } from '../games/met
 import { interactionById, interactionMeta } from '../interactions/meta'
 import type { InteractionCategory, InteractionMeta } from '../interactions/types'
 import { toolMeta, toolMetaById, type ToolMeta } from '../manipulatives/meta'
-import { guideBySlug, guides, type Guide } from '../data/guides'
+import type { Guide } from '../data/guides'
+import { fullGuides, guideIndex, guideIndexBySlug, toGuideMeta, type GuideMeta } from '../data/guideIndex'
 import { externalLinks } from '../data/links'
 import type { Activity, ExternalLink, Grade, ManipulativeTool } from '../data/types'
 import { seoOverrides } from './seoOverrides'
@@ -23,7 +24,7 @@ interface Base {
   games: GameMeta[]
   interactions: InteractionMeta[]
   tools: ToolMeta[]
-  guides: Guide[]
+  guideIndex: GuideMeta[]
   links: ExternalLink[]
 }
 
@@ -33,7 +34,7 @@ const base = (): Base =>
     games: gameMeta.slice(),
     interactions: interactionMeta.slice(),
     tools: toolMeta.slice(),
-    guides: guides.slice(),
+    guideIndex: guideIndex.slice(),
     links: externalLinks.slice(),
   })
 
@@ -42,7 +43,8 @@ export const builtin = {
   games: () => base().games,
   interactions: () => base().interactions,
   tools: () => base().tools,
-  guides: () => base().guides,
+  /** Tam rehberler: yalnızca src/data/guides.ts yüklendiyse (panel onu içe aktarır) */
+  guides: (): Guide[] => full?.orig ?? [],
   links: () => base().links,
 }
 
@@ -153,6 +155,7 @@ function rebuild<T>(
   kind: CmsKind,
   makeCustom: (e: CmsEntry) => T | null,
   customFirst = false,
+  project: (x: T) => T = (x) => x,
 ) {
   const mine = entries.filter((e) => e.kind === kind)
   const patches = new Map(mine.filter((e) => e.origin === 'builtin').map((e) => [e.ref, e]))
@@ -160,7 +163,7 @@ function rebuild<T>(
   for (const item of orig) {
     const e = patches.get(keyOf(item))
     if (e?.hidden) continue
-    out.push(e ? mergePatch(item, e.data) : item)
+    out.push(e ? project(mergePatch(item, e.data)) : item)
   }
   const custom: T[] = []
   for (const e of mine) {
@@ -180,6 +183,18 @@ function rebuild<T>(
 let current: CmsEntry[] = []
 export const currentEntries = () => current
 
+/** Tam rehber metinleri ayrı yüklenir (bkz. data/guideIndex.ts); yüklenince kayıtlar onlara da uygulanır */
+let full: { arr: Guide[]; bySlug: Record<string, Guide>; orig: Guide[] } | null = null
+function rebuildFullGuides(entries: CmsEntry[]) {
+  if (full) rebuild(full.arr, full.bySlug, (g) => g.slug, full.orig, entries, 'guide', customGuide)
+}
+/** src/data/guides.ts modülü yüklenince kendini kaydeder */
+export function attachGuides(arr: Guide[], bySlug: Record<string, Guide>) {
+  full = { arr, bySlug, orig: arr.slice() }
+  fullGuides.bySlug = bySlug
+  rebuildFullGuides(current)
+}
+
 /**
  * Kayıtları uygular. `activities` verilirse (derleme) sınıf dizileri de yerinde güncellenir;
  * tarayıcıda etkinlikler sınıf yüklendikçe overlayActivities ile uygulanır.
@@ -190,7 +205,8 @@ export function applyOverlay(entries: CmsEntry[], activities?: Record<Grade, Act
   rebuild(gameMeta, gameMetaById as Record<string, GameMeta>, (m) => m.id, b.games, entries, 'game', customGame, true)
   rebuild(interactionMeta, interactionById, (m) => m.id, b.interactions, entries, 'interaction', customInteraction, true)
   rebuild(toolMeta, toolMetaById as Record<string, ToolMeta>, (m) => m.id, b.tools, entries, 'manipulative', customTool)
-  rebuild(guides, guideBySlug, (g) => g.slug, b.guides, entries, 'guide', customGuide)
+  rebuild(guideIndex, guideIndexBySlug, (g) => g.slug, b.guideIndex, entries, 'guide', (e) => toGuideMeta(customGuide(e)), false, (g) => toGuideMeta(g))
+  rebuildFullGuides(entries)
 
   // Bağlantılar: yerleşiklerin kimliği sıra numarası
   const linkPatches = new Map(entries.filter((e) => e.kind === 'link' && e.origin === 'builtin').map((e) => [e.ref, e]))

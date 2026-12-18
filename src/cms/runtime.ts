@@ -75,7 +75,7 @@ export function initCms() {
   started = true
   if (isPreviewMode()) {
     listenPreview()
-    readyPromise = fetchPublishedEntries()
+    readyPromise = fetchPublishedEntries(6000, true)
       .then((entries) => {
         published = entries
         apply(merged())
@@ -113,7 +113,7 @@ export function initCms() {
 /** Panelde kayıt yapılınca sitenin bu sekmedeki kopyasını hemen güncelle */
 export async function refreshCms() {
   if (!cmsEnabled) return
-  const entries = await fetchPublishedEntries()
+  const entries = await fetchPublishedEntries(6000, true)
   apply(entries)
   try {
     localStorage.setItem(CACHE_KEY, JSON.stringify(entries))

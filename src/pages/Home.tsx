@@ -12,7 +12,7 @@ import { toolMeta, toolMetaById, type ToolMeta } from '../manipulatives/meta'
 import { gameMeta, gameMetaById, type GameId, type GameMeta } from '../games/meta'
 import { interactionById, interactionMeta } from '../interactions/meta'
 import type { InteractionMeta } from '../interactions/types'
-import { guides } from '../data/guides'
+import { guideIndex } from '../data/guideIndex'
 import { GUIDES_PATH, ONLINE_LESSON_PATH } from '../lib/seo'
 import { useSiteSearch } from '../lib/siteSearch'
 import { usePageContent } from '../cms/pageContent'
@@ -381,7 +381,7 @@ const MAIN_LINKS = [
   { to: '/oyunlar', icon: Gamepad2, tint: '#eef3fd', ink: '#2f5bd3', count: () => `${gameMeta.length} oyun` },
   { to: '/etkilesimler', icon: Telescope, tint: '#eaf6f2', ink: '#1f8a5b', count: () => `${interactionMeta.filter((m) => m.ready).length} etkileşim` },
   { to: '/manipulatifler', icon: Blocks, tint: '#fdf3e9', ink: '#b8660b', count: () => `${toolMeta.length} materyal` },
-  { to: GUIDES_PATH, icon: BookOpen, tint: '#fcf0f3', ink: '#b43868', count: () => `${guides.length} konu` },
+  { to: GUIDES_PATH, icon: BookOpen, tint: '#fcf0f3', ink: '#b43868', count: () => `${guideIndex.length} konu` },
 ]
 
 function Landing({ c, sections, variant }: { c: HomeContent; sections: HomeSectionId[]; variant: HomeVariant }) {
