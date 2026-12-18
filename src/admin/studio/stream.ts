@@ -115,24 +115,62 @@ export async function streamCall(body: Record<string, unknown>, onEvent: (e: Str
   const { data: s } = await sb.auth.getSession()
   const token = s.session?.access_token
   if (!token) throw new Error('Oturum süresi doldu, yeniden giriş yapın.')
-  const r = await fetch(`${SUPABASE_URL}/functions/v1/studio`, {
-    method: 'POST',
-    headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
-    body: JSON.stringify(body),
-    signal,
-  })
-  const type = r.headers.get('content-type') ?? ''
-  if (!type.includes('text/event-stream')) {
-    const json = (await r.json().catch(() => ({}))) as Record<string, unknown>
-    if (!r.ok || json.error) throw new Error(String(json.error ?? `Stüdyo hatası (${r.status})`))
-    return { json }
+  // Kopma bekçisi: sunucu 10 sn'de bir "keepalive" yollar. Bu süre boyunca hiç bayt gelmezse
+  // bağlantı ölmüştür (worker öldürüldü, ağ koptu…): beklemeden kes ki çağıran yeniden bağlansın.
+  const ctrl = new AbortController()
+  const onOuterAbort = () => ctrl.abort()
+  signal?.addEventListener('abort', onOuterAbort)
+  let stalled = false
+  let watchdog: ReturnType<typeof setTimeout> | undefined
+  const feed = (ms = STALL_MS) => {
+    clearTimeout(watchdog)
+    watchdog = setTimeout(() => {
+      stalled = true
+      ctrl.abort()
+    }, ms)
   }
-  const reader = r.body!.getReader()
+  try {
+    // Başlatma isteği OpenAI'de işi kurar (görsellerle birkaç saniye sürebilir): ilk cevaba daha uzun süre tanı
+    feed(60_000)
+    const r = await fetch(`${SUPABASE_URL}/functions/v1/studio`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json', Accept: 'text/event-stream' },
+      body: JSON.stringify(body),
+      signal: ctrl.signal,
+    })
+    feed()
+    const type = r.headers.get('content-type') ?? ''
+    if (!type.includes('text/event-stream')) {
+      const json = (await r.json().catch(() => ({}))) as Record<string, unknown>
+      if (!r.ok || json.error) throw new Error(String(json.error ?? `Stüdyo hatası (${r.status})`))
+      return { json }
+    }
+    return await readEvents(r.body!.getReader(), onEvent, () => feed())
+  } catch (e) {
+    if (stalled && !signal?.aborted) throw new StreamStalled()
+    throw e
+  } finally {
+    clearTimeout(watchdog)
+    signal?.removeEventListener('abort', onOuterAbort)
+  }
+}
+
+/** Akış bir süredir sessiz: bağlantı ölü sayıldı (yeniden bağlanılmalı) */
+export class StreamStalled extends Error {
+  constructor() {
+    super('Bağlantı yanıt vermiyor')
+  }
+}
+/** Keepalive aralığının (10 sn) birkaç katı: tek bir gecikmiş paket bağlantıyı düşürmesin */
+const STALL_MS = 35_000
+
+async function readEvents(reader: ReadableStreamDefaultReader<Uint8Array>, onEvent: (e: StreamEvent) => void, feed: () => void): Promise<{ json?: Record<string, unknown> }> {
   const dec = new TextDecoder()
   let buf = ''
   for (;;) {
     const { done, value } = await reader.read()
     if (done) break
+    feed()
     buf += dec.decode(value, { stream: true })
     let i: number
     while ((i = buf.indexOf('\n\n')) >= 0) {

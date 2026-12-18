@@ -71,11 +71,12 @@ function StudioCard() {
                 ))}
               </datalist>
             </Field>
-            <Field label="Düşünme düzeyi" help="Yüksek düzey daha özenli ama daha yavaş üretir.">
+            <Field label="Düşünme düzeyi" help="Yüksek düzey daha özenli ama daha yavaş üretir. Otomatik: ilk üretimde Dengeli, düzeltmelerde Hızlı.">
               <Segmented
-                value={s.effort ?? 'medium'}
+                value={s.effort ?? 'auto'}
                 onChange={(effort) => setS({ ...s, effort })}
                 options={[
+                  { value: 'auto', label: 'Otomatik' },
                   { value: 'low', label: 'Hızlı' },
                   { value: 'medium', label: 'Dengeli' },
                   { value: 'high', label: 'Özenli' },

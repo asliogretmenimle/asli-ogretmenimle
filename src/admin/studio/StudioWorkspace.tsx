@@ -32,7 +32,7 @@ import { SessionTracker } from '../../lib/report'
 import { TrackerProvider } from '../../lib/trackerContext'
 import { studioCall } from '../api'
 import { LiveBuild } from './LiveBuild'
-import { emptyLive, liveFromText, responseText, streamCall, type LiveState, type StreamEvent } from './stream'
+import { StreamStalled, emptyLive, liveFromText, responseText, streamCall, type LiveState, type StreamEvent } from './stream'
 import { kindInfo } from '../catalog'
 import { sb } from '../supabase'
 import { Badge, Button, Empty, IconButton, Segmented, Select, cx, inputCls, useToast } from '../ui'
@@ -215,6 +215,8 @@ export function StudioWorkspace() {
     let completed: StreamEvent['response'] | null = null
     let failed: string | null = null
     let streamBroken = false
+    let rotated = false
+    let received = 0
     let state = emptyLive()
     setLive(state)
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -228,6 +230,11 @@ export function StudioWorkspace() {
       if (!timer) timer = setTimeout(flush, 120)
     }
     const onEvent = (e: StreamEvent) => {
+      if (e.type === 'studio.rotate') {
+        rotated = true
+        return
+      }
+      received++
       if (typeof e.sequence_number === 'number') seq = Math.max(seq, e.sequence_number)
       switch (e.type) {
         case 'response.created':
@@ -270,20 +277,23 @@ export function StudioWorkspace() {
       schedule()
     }
 
+    // Akış, iş bitene kadar sınırsız kez yeniden bağlanır. Sunucu her ~2 dakikada bir akışı kendisi
+    // kapatır ("studio.rotate": Edge Function süre sınırı) ve bu olağandır. Yalnızca art arda
+    // verimsiz bağlantılar (hiç olay gelmeden kopan, hata veren) sayılır; çoğalırsa sorgulamaya düşülür.
     let fallbackToPoll = false
-    for (let attempt = 0; attempt < 4 && alive.current && !completed && !failed && !streamBroken; attempt++) {
+    let bad = 0
+    let first = true
+    while (alive.current && !completed && !failed) {
       if (jobId && stopRef.current === jobId) return
       const ctrl = new AbortController()
       abortRef.current = ctrl
+      const before = received
+      const t0 = Date.now()
+      rotated = false
+      streamBroken = false
       try {
-        const body = attempt === 0 && opts.startBody ? { ...opts.startBody, stream: true } : { action: 'stream', id: jobId, after: jobId === opts.resumeId && attempt === 0 ? 0 : seq }
-        if (attempt > 0 || !opts.startBody) {
-          // Sürdürme: baştan alınıyorsa metni sıfırla
-          if ((body as { after: number }).after === 0) {
-            text = ''
-            thoughts.length = 0
-          }
-        }
+        const body = first && opts.startBody ? { ...opts.startBody, stream: true } : { action: 'stream', id: jobId, after: seq }
+        first = false
         const r = await streamCall(body, onEvent, ctrl.signal)
         if (r.json) {
           // Sunucu akış desteklemiyor: iş kimliğiyle sorgulamaya geç
@@ -302,10 +312,32 @@ export function StudioWorkspace() {
           if (timer) clearTimeout(timer)
           setLive(null)
           if (opts.withUser) await persist(opts.withUser)
-          return finishWithError(null, (e as Error).message, opts.shown)
+          return finishWithError(null, e instanceof StreamStalled ? 'Stüdyo sunucusu yanıt vermedi. Tekrar deneyin.' : (e as Error).message, opts.shown)
         }
       }
-      if (!jobId) break
+      if (!jobId || completed || failed || !alive.current) break
+      if (stopRef.current === jobId) return
+
+      if (streamBroken) {
+        // OpenAI akışı sürdüremedi (iş bitmiş olabilir): durumu bir kez sor
+        const r = await studioCall<{ status: string; result?: StudioResult; error?: string }>({ action: 'poll', id: jobId }).catch(() => null)
+        if (!alive.current || stopRef.current === jobId) return
+        if (r?.status === 'completed' && r.result) {
+          if (timer) clearTimeout(timer)
+          abortRef.current = null
+          return handleResult(r.result, jobId, opts.shown, opts.wasRetry)
+        }
+        if (r?.status === 'failed') {
+          failed = r.error ?? 'Üretim başarısız oldu.'
+          break
+        }
+      }
+
+      // Olay geldiyse ya da sunucu akışı olağan biçimde döndürdüyse sağlıklı: hemen yeniden bağlan
+      const healthy = received > before || (rotated && Date.now() - t0 > 20_000)
+      if (healthy) bad = 0
+      else if (++bad >= 6) break
+      else await sleep(Math.min(500 * 2 ** bad, 8000))
     }
     if (timer) clearTimeout(timer)
     abortRef.current = null

@@ -152,7 +152,8 @@ export async function restoreRevision(r: Revision) {
 // ---------------------------------------------------------------------------
 export interface StudioSettings {
   model?: string
-  effort?: 'minimal' | 'low' | 'medium' | 'high'
+  /** Boş ya da 'auto': sıfırdan üretimde 'medium', var olan çalışmada düzeltmede 'low' */
+  effort?: 'auto' | 'minimal' | 'low' | 'medium' | 'high'
   instructions?: string
   autoDeploy?: boolean
 }

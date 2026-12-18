@@ -17,6 +17,8 @@
  *   OPENAI_API_KEY       panelden (Ayarlar → OpenAI anahtarı) girilmediyse gerekli
  *   OPENAI_MODEL         isteğe bağlı (varsayılan gpt-5); panel Ayarlar'dan da değiştirilebilir
  *   VERCEL_DEPLOY_HOOK   isteğe bağlı
+ *   STUDIO_STREAM_SECONDS isteğe bağlı (varsayılan 130): canlı akışın kaç saniyede bir yenileneceği;
+ *                        ücretli planda (400 sn sınır) ör. 380 yapılabilir
  */
 import { createClient } from 'jsr:@supabase/supabase-js@2'
 
@@ -216,9 +218,80 @@ async function openaiFetch(path: string, init: RequestInit = {}, keyOverride?: s
   })
 }
 
-/** OpenAI olay akışını panele olduğu gibi iletir */
-const sse = (body: ReadableStream<Uint8Array> | null) =>
-  new Response(body, { headers: { ...cors, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' } })
+// ---------------------------------------------------------------------------
+// Canlı akış aktarımı
+// ---------------------------------------------------------------------------
+
+/**
+ * Edge Function'ın duvar saati sınırı (ücretsiz planda 150 sn) dolunca worker öldürülür ve bağlantı
+ * temiz kapanmaz: panel kopmayı ancak ~30 sn sonra fark eder. Bu yüzden akış sınırdan önce
+ * kendiliğinden kapatılır ve panele "studio.rotate" olayı gönderilir; panel hemen kaldığı yerden
+ * yeniden bağlanır. Sınır worker başına işlediği (worker'lar istekler arasında yeniden kullanılır)
+ * için süre worker'ın açılışından sayılır. Ücretli planda STUDIO_STREAM_SECONDS ile uzatılabilir.
+ */
+const WORKER_BOOT = Date.now()
+const STREAM_BUDGET_MS = Math.max(20, Number(Deno.env.get('STUDIO_STREAM_SECONDS')) || 130) * 1000
+/** Düşünme sırasında OpenAI uzun süre olay göndermeyebilir; bağlantının canlı olduğunu panele bildir */
+const KEEPALIVE_MS = 10_000
+const enc = new TextEncoder()
+
+function sse(upstream: ReadableStream<Uint8Array> | null, requestStart: number) {
+  // Yeniden kullanılan eski bir worker'da süre neredeyse dolmuş olabilir: yine de birkaç saniye akıt
+  const deadline = Math.max(WORKER_BOOT + STREAM_BUDGET_MS, requestStart + 5000)
+  const reader = upstream?.getReader()
+  let closed = false
+  let boundary = true // gönderilen son bayt bir olayın sonu mu? (araya ping/rotate yalnızca orada girer)
+  let lastByte = 10
+  let ping: ReturnType<typeof setInterval> | undefined
+  let stop: ReturnType<typeof setTimeout> | undefined
+
+  const body = new ReadableStream<Uint8Array>({
+    start(ctrl) {
+      const finish = (rotate: boolean) => {
+        if (closed) return
+        closed = true
+        clearInterval(ping)
+        clearTimeout(stop)
+        try {
+          if (rotate) ctrl.enqueue(enc.encode(`${boundary ? '' : '\n\n'}data: {"type":"studio.rotate"}\n\n`))
+          ctrl.close()
+        } catch {
+          /* panel zaten ayrıldı */
+        }
+        reader?.cancel().catch(() => {})
+      }
+      if (!reader) return finish(false)
+      stop = setTimeout(() => finish(true), Math.max(0, deadline - Date.now()))
+      ping = setInterval(() => {
+        if (!closed && boundary) ctrl.enqueue(enc.encode(': keepalive\n\n'))
+      }, KEEPALIVE_MS)
+      ;(async () => {
+        try {
+          for (;;) {
+            const { done, value } = await reader.read()
+            if (done || closed) break
+            if (!value?.length) continue
+            ctrl.enqueue(value)
+            const last = value[value.length - 1]
+            const prev = value.length > 1 ? value[value.length - 2] : lastByte
+            boundary = last === 10 && prev === 10
+            lastByte = last
+          }
+        } catch {
+          /* OpenAI bağlantısı koptu: panel kaldığı yerden sürdürür */
+        }
+        finish(false)
+      })()
+    },
+    cancel() {
+      closed = true
+      clearInterval(ping)
+      clearTimeout(stop)
+      reader?.cancel().catch(() => {})
+    },
+  })
+  return new Response(body, { headers: { ...cors, 'Content-Type': 'text/event-stream; charset=utf-8', 'Cache-Control': 'no-cache, no-transform', 'X-Accel-Buffering': 'no' } })
+}
 
 async function errorMessage(r: Response) {
   const text = await r.text()
@@ -293,6 +366,7 @@ function buildInput(b: StartBody) {
 }
 
 Deno.serve(async (req) => {
+  const started = Date.now()
   if (req.method === 'OPTIONS') return new Response('ok', { headers: cors })
   if (req.method !== 'POST') return json({ error: 'POST bekleniyor' }, 405)
 
@@ -332,7 +406,9 @@ Deno.serve(async (req) => {
         const b = body as unknown as StartBody
         if (!b.prompt?.trim()) return json({ error: 'İstek boş' }, 400)
         const instructions = settings.instructions?.trim() ? `${SYSTEM_PROMPT}\n\n# Öğretmenin kalıcı yönergeleri\n${settings.instructions.trim()}` : SYSTEM_PROMPT
-        const effort = ['minimal', 'low', 'medium', 'high'].includes(settings.effort ?? '') ? settings.effort : 'medium'
+        // Otomatik (ayar boş ya da "auto"): sıfırdan üretim özenli ister; var olan çalışmada düzeltme
+        // ise küçük bir değişikliktir ve düşük düzey hem çok daha hızlı hem yeterlidir.
+        const effort = ['minimal', 'low', 'medium', 'high'].includes(settings.effort ?? '') ? settings.effort : b.current?.html || b.current?.quiz ? 'low' : 'medium'
         // Düşünme (reasoning) yalnızca gpt-5 / o-serisi modellerde var; diğerlerinde parametre hata verir
         const reasoning = /^(gpt-5|o\d)/i.test(model)
         const payload = (summary: boolean) => ({
@@ -355,7 +431,7 @@ Deno.serve(async (req) => {
             up = await openaiFetch('/responses', { method: 'POST', body: JSON.stringify({ ...payload(false), stream: true }) })
           }
           if (!up.ok) return json({ error: await errorMessage(up) }, 502)
-          return sse(up.body)
+          return sse(up.body, started)
         }
         const resp = await openai('/responses', { method: 'POST', body: JSON.stringify(payload(false)) })
         return json({ id: resp.id, status: resp.status, model })
@@ -393,7 +469,7 @@ Deno.serve(async (req) => {
         const after = Math.max(0, Number(body.after) || 0)
         const up = await openaiFetch(`/responses/${id}?stream=true&starting_after=${after}`)
         if (!up.ok) return json({ error: await errorMessage(up) }, 502)
-        return sse(up.body)
+        return sse(up.body, started)
       }
 
       case 'cancel': {

@@ -57,7 +57,7 @@ OpenAI anahtarı tarayıcıya hiç gitmez; Edge Function'da gizli tutulur.
 1. Edge Functions → **Deploy a new function → Via Editor**, adı `studio`.
 2. `supabase/functions/studio/index.ts` dosyasının tamamını yapıştırıp **Deploy**.
 3. Fonksiyonun **Details/Settings** bölümünde **Verify JWT** (Enforce JWT verification) **kapalı** olsun; yetkiyi fonksiyon kendisi denetler.
-4. OpenAI anahtarını panelde **Ayarlar → OpenAI anahtarı**'ndan girin (ya da Edge Functions → Secrets: `OPENAI_API_KEY`). İsteğe bağlı secret'lar: `OPENAI_MODEL`, `VERCEL_DEPLOY_HOOK`.
+4. OpenAI anahtarını panelde **Ayarlar → OpenAI anahtarı**'ndan girin (ya da Edge Functions → Secrets: `OPENAI_API_KEY`). İsteğe bağlı secret'lar: `OPENAI_MODEL`, `VERCEL_DEPLOY_HOOK`, `STUDIO_STREAM_SECONDS` (varsayılan 130; Edge Function süre sınırı nedeniyle canlı akış bu aralıkla yenilenir, ücretli planda ör. 380).
 
 `index.ts` her güncellendiğinde fonksiyonun kodunu aynı şekilde yeniden yapıştırıp **Deploy** edin.
 
