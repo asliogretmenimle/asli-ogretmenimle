@@ -59,7 +59,15 @@ function phaseLabel(kind: StudioKind, live: LiveState) {
 }
 
 /** Betikleri etkisiz şablona çevir (sandbox zaten çalıştırmaz; konsolu da kirletmesin) */
-const neutralize = (h: string) => h.replace(/<script\b/gi, '<template data-lb-script').replace(/<\/script>/gi, '</template>')
+const neutralize = (h: string) =>
+  h
+    .replace(/<script\b/gi, '<template data-lb-script')
+    .replace(/<\/script>/gi, '</template>')
+    // Satır içi olay işleyicileri (onclick=…) ve javascript: bağlantıları da betiktir: sandbox
+    // bunları zaten engeller ama her biri için konsola "Blocked script execution" yazar
+    // (parçalar etiket ortasından bölünebildiği için etiket bağlamı aranmaz; yalnızca geçici önizleme)
+    .replace(/(\s)on([a-z]+\s*=\s*["'])/gi, '$1data-lb-on$2')
+    .replace(/(\s(?:href|src|action)\s*=\s*["']?)\s*javascript:/gi, '$1#')
 
 /** Gövdede görünür bir öğe başladı mı? (Önce uzun <style> bloğu yazılır; o sırada eskiz kalsın) */
 const hasBodyContent = (h: string) => {

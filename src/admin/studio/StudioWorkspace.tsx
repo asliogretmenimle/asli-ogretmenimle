@@ -214,6 +214,7 @@ export function StudioWorkspace() {
     const thoughts: string[] = []
     let completed: StreamEvent['response'] | null = null
     let failed: string | null = null
+    let streamBroken = false
     let state = emptyLive()
     setLive(state)
     let timer: ReturnType<typeof setTimeout> | null = null
@@ -259,14 +260,18 @@ export function StudioWorkspace() {
           failed = e.response?.error?.message ?? 'Üretim başarısız oldu.'
           break
         case 'error':
-          failed = e.message ?? 'Üretim sırasında hata oluştu.'
+          // Akış hatası işin kendisinin başarısız olduğu anlamına gelmez: OpenAI, tamamlanmış (ya da
+          // akışı sona ermiş) bir işi sürdürmeye çalışınca da "server_error" döner. İş kimliği varsa
+          // sonucu sorgulayarak (poll) al; gerçek başarısızlık orada bildirilir.
+          if (jobId) streamBroken = true
+          else failed = e.error?.message ?? e.message ?? 'Üretim sırasında hata oluştu.'
           break
       }
       schedule()
     }
 
     let fallbackToPoll = false
-    for (let attempt = 0; attempt < 4 && alive.current && !completed && !failed; attempt++) {
+    for (let attempt = 0; attempt < 4 && alive.current && !completed && !failed && !streamBroken; attempt++) {
       if (jobId && stopRef.current === jobId) return
       const ctrl = new AbortController()
       abortRef.current = ctrl

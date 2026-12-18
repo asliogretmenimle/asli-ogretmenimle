@@ -106,6 +106,8 @@ export interface StreamEvent {
   summary_index?: number
   message?: string
   code?: string
+  /** OpenAI akış hatası: {"type":"error","error":{"message":...}} */
+  error?: { message?: string; code?: string | null; type?: string } | null
 }
 
 /** Edge Function'a POST atar ve gelen SSE olaylarını sırayla verir. Akış desteklenmiyorsa (JSON cevap) onu döndürür. */
